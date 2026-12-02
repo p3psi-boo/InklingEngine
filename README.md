@@ -1,6 +1,6 @@
 # InklingEngine
 
-InklingEngine 是面向 Inkling 2 Mini 模型的 NVIDIA GPU 推理引擎。本仓库基于上游 InklingEngine（原 Rust + CUDA 实现，保留于 `crates/` 目录作为参照实现），新增了 Zig 0.17.1 宿主实现（`build.zig`、`src/core/`、`src/cuda/`、`src/engine/`、`src/main.zig`）以及面向 NVIDIA RTX 3090（Ampere `sm_86`）的 CUDA 核函数目录（`kernels/`）。
+InklingEngine 是面向 Inkling 2 Mini 模型的 NVIDIA GPU 推理引擎。本仓库基于上游 InklingEngine（原 Rust + CUDA 实现，保留于 `crates/` 目录作为参照实现），提供完整的 Zig 0.17.1 宿主实现（`build.zig`、`src/core/`、`src/cuda/`、`src/engine/`、`src/server/`、`src/main.zig`）以及面向 NVIDIA RTX 3090（Ampere `sm_86`）的 CUDA 核函数目录（`kernels/`）。
 
 > InklingEngine 为独立项目，与 Thinking Machines Lab 无隶属或背书关系。
 
@@ -14,12 +14,13 @@ InklingEngine 是面向 Inkling 2 Mini 模型的 NVIDIA GPU 推理引擎。本�
 
 ### Zig 宿主实现特性
 
-Zig 实现（版本 `0.5.2`，最低要求 Zig `0.17.1`）不依赖外部 C/Rust 运行时库：
+Zig 实现（版本 `0.5.2`，最低要求 Zig `0.17.1`）不依赖外部 C/Rust 运行时库与外部 HTTP 框架：
 
 - **CUDA 运行时加载**：通过动态加载 `libcuda.so.1`（CUDA Driver API）与 NVML 直接管理设备内存、流、事件与 CUDA Graph。
 - **GGUF 解析**：内置 GGUF v2/v3 `mmap` 解析器，支持张量元数据读取与零拷贝权重映射。
 - **分词与模板**：纯 Zig 实现 o200k BPE 分词器（在 579,263 段 Unicode 测试语料上与 Python `regex` 基准保持 0 差异）与聊天模板渲染器（与 Jinja oracle 保持 0 差异）。
 - **量化编解码**：完整实现 18 种 GGML 量化格式的标量解码与权重重排，数值输出与 Rust 参照实现逐比特一致。
+- **全功能扩展**：纯 Zig 原生覆盖 OpenAI 兼容 HTTP/SSE 服务端、JSON Schema 结构化输出约束解码、多模态视觉编码、LoRA 适配器加载、DSpark/DFlash2 投机解码、多流批处理以及分层 CPU MoE 卸载。
 
 ### 目录结构
 
@@ -28,10 +29,11 @@ Zig 实现（版本 `0.5.2`，最低要求 Zig `0.17.1`）不依赖外部 C/Rust
 | `build.zig` / `build.zig.zon` | Zig 构建脚本与包清单 |
 | `src/core/` | GGUF 解析、配置加载、o200k 分词器、聊天模板与 `.npy` 读取 |
 | `src/cuda/` | CUDA Driver API 与 NVML 动态绑定封装 |
-| `src/engine/` | 量化编解码、权重加载与重排、Prefill/Decode 调度、DFlash2 投机解码、GPU 剖析与 `.ink3090` 打包 |
-| `src/main.zig` | CLI 入口与各子命令实现 |
+| `src/engine/` | 量化编解码（`codecs.zig`）、权重重排（`repack.zig`）、GPU 剖析（`profile.zig`）、`.ink3090` 打包（`pack3090.zig`）、DFlash2 投机解码（`dflash2.zig`）、DSpark 投机解码（`dspark.zig`）、多流批处理（`parallel.zig`）、LoRA 适配器（`lora.zig`）、图像解码与视觉编码（`image.zig`、`vision.zig`）、CPU MoE 卸载规划与执行（`offload.zig`、`cpu_moe.zig`） |
+| `src/server/` | 纯 Zig OpenAI 兼容 HTTP/SSE 服务端（`root.zig`）、请求/响应与鉴权协议（`protocol.zig`）、JSON Schema 约束解码（`structured.zig`） |
+| `src/main.zig` | CLI 入口与全部 23 个子命令实现 |
 | `kernels/` | CUDA `.cu` / `.cuh` 核函数源码 |
-| `crates/` | 上游 Rust + CUDA 参照实现（含 `serve`、视觉、LoRA、多流与 CPU offload） |
+| `crates/` | 保留的上游 Rust + CUDA 参照实现 |
 | `docs/` | 模型结构、服务端与性能说明文档 |
 | `tests/` / `tools/` | 测试语料、参考脚本与辅助工具 |
 
@@ -55,9 +57,13 @@ zig build -Dcuda-archs=86 -Doptimize=ReleaseFast -Dptxas-verbose=true
 # 复用已编译好的 CUDA fatbin
 zig build -Dfatbin=/path/to/inkling_kernels.fatbin -Doptimize=ReleaseFast
 
-# 无 GPU 宿主环境编译（嵌入空 fatbin）与离线核心单元测试
+# 无 GPU 宿主环境编译（嵌入空 fatbin）
 zig build -Dno-cuda=true -Doptimize=ReleaseFast
+
+# 离线单元测试（共 42 项；test-core 默认联动 test-engine 与 test-server）
 zig build test-core -Dno-cuda=true
+zig build test-engine -Dno-cuda=true
+zig build test-server -Dno-cuda=true
 ```
 
 构建产物默认输出至 `zig-out/bin/inkling`。`build.zig` 支持通过环境变量 `NVCC`（或 `CUDA_PATH`）与 `NVCC_CCBIN` 指定编译器路径。
@@ -80,24 +86,40 @@ nix shell nixpkgs#zig nixpkgs#cudaPackages.cuda_nvcc nixpkgs#cudaPackages.cuda_c
 全局选项位于子命令之前：
 
 ```sh
-inkling [--top-k 4..8] [--kv K[:V] | --kv-k K --kv-v V] COMMAND ...
+inkling [--top-k 4..8] [--kv K[:V] | --kv-k K --kv-v V] [--offload auto|off|none|all|N] [--parallel 1..8] [--lora PATH] [--draft PATH] [--draft-n N] [--draft-tree W] COMMAND ...
 ```
 
 ### 核心全局选项
 
-- `--kv <fmt>` / `--kv-k <fmt>` / `--kv-v <fmt>`：设置全注意力层 KV Cache 存储格式，可选 `q4`、`q5`、`q6`、`q8`、`f16`（默认 `q6`）。在 `bench` 子命令中 `--kv` 还支持逗号分隔列表（如 `--kv q4,q6,q8`）。也可通过环境变量 `INKLING_KV`、`INKLING_KV_K`、`INKLING_KV_V`、`INKLING_KV_LIST` 配置。
-- `--top-k <4..8>`：设置 MoE 路由激活专家数（默认 `8`）。设为小于 `8` 属于实验性路由裁剪，会引入输出精度损失。
+- `--kv <fmt>` / `--kv-k <fmt>` / `--kv-v <fmt>`：设置全注意力层 KV Cache 存储格式，可选 `q4`、`q5`、`q6`、`q8`、`f16`（默认 `q6`）。在 `bench` 子命令中 `--kv` 支持逗号分隔列表（如 `--kv q4,q6,q8`）。也可通过环境变量 `INKLING_KV`、`INKLING_KV_K`、`INKLING_KV_V`、`INKLING_KV_LIST` 配置。
+- `--offload <auto|off|none|all|N>`：设置 MoE 专家权重 CPU 卸载策略（默认 `auto`；也可通过 `INKLING_OFFLOAD` 配置）。
+- `--draft <path>`：加载草稿模型路径（环境变量 `INKLING_DRAFT`）。传入目录时加载 DFlash2 草稿模型，传入 `.gguf` 文件时加载 DSpark 草稿模型。
+- `--draft-n <N>`：设置链式草稿步长 `N`（支持 `1..7`，默认 `3`；环境变量 `INKLING_DRAFT_N`）。
+- `--draft-tree <W>`：设置 DFlash2 晶格树宽度 `W`（支持 `0..16`，默认 `8`；设为 `0` 时切换回链式草稿模式；环境变量 `INKLING_DRAFT_TREE`）。
+- `--parallel <1..8>`：设置批处理并发流数量（支持 `1..8`，环境变量 `INKLING_PARALLEL`）。
+- `--lora <path>`：加载 llama.cpp 格式的 GGUF LoRA 适配器文件（环境变量 `INKLING_LORA`）。
+- `--top-k <4..8>`：设置 MoE 路由激活专家数（默认 `8`；注意在 `serve` 子命令之后出现的 `--top-k` 表示采样参数而非 MoE 路由数）。设为小于 `8` 属于实验性路由裁剪，会引入输出精度损失。
 
-### 子命令列表
+### 子命令列表（共 23 个）
 
 以下子命令与选项均与 [src/main.zig](src/main.zig) 实际解析逻辑对应：
 
 | 子命令 | 用法与支持选项 | 说明 |
 |---|---|---|
-| `generate` | `inkling generate MODEL PROMPT_OR_FILE [MAX_NEW] [--temp T] [--seed N] [--ctx N] [--draft DIR] [--draft-n N] [--draft-tree W]` | 单流文本生成（`PROMPT_OR_FILE` 可为文本或 UTF-8 文件路径，默认最大生成 64 token、`--ctx 16384`） |
-| `bench` | `inkling bench MODEL [--ctx N] [--fill LIST] [--gen N] [--kv LIST] [--draft DIR] [--draft-n N] [--draft-tree W]` | 测试不同上下文深度（`--fill` 逗号分隔，如 `0,8k,32k,128k`）的 Prefill 与 Decode 吞吐 |
+| `serve` | `inkling serve MODEL [--mmproj PATH] [--ctx 131072] [--host 127.0.0.1] [--port 8080] [--api-key K] [--model-id ID] [--insecure-no-auth] [--cors] [--silent] [--reasoning-budget N] [--no-loop-guard] [--temp 0.8] [--top-p 0.95] [--top-k 40] [--min-p 0.05] [--repeat-penalty 1.0] [--repeat-last-n 64]` | 启动 OpenAI 兼容 HTTP/SSE 服务端（默认 `--ctx 131072`、`--host 127.0.0.1`、`--port 8080`，`--api-key` 可由 `INKLING_API_KEY` 提供） |
+| `generate` | `inkling generate MODEL PROMPT_OR_FILE [MAX_NEW] [--temp T] [--seed N] [--ctx N] [--draft DIR]` | 单流文本生成（`PROMPT_OR_FILE` 可为文本或 UTF-8 文件路径，默认最大生成 64 token、`--ctx 16384`） |
+| `bench` | `inkling bench MODEL [--ctx N] [--fill LIST] [--gen N] [--kv LIST] [--draft DIR]` | 测试不同上下文深度（`--fill` 逗号分隔，如 `0,8k,32k,128k`）的 Prefill 与 Decode 吞吐 |
 | `spectest` | `inkling spectest MODEL DRAFT [--tree W] [--gen N] [--prompt TEXT] [--probe-cascade] [--profile-tree]` | 对比无草稿、链式与晶格树投机解码的匹配前缀、接受率与各阶段 GPU 耗时 |
-| `profile` | `inkling profile MODEL [--ctx N] [--fill LIST] [--steps 32]` | 基于 `cuEventElapsedTime` 输出 Prefill 与 Decode 逐阶段、逐核函数 GPU 耗时统计 |
+| `profile` | `inkling profile MODEL [--ctx N] [--fill LIST] [--steps 32] [--kv q6]` | 基于 `cuEventElapsedTime` 输出 Prefill 与 Decode 逐阶段、逐核函数 GPU 耗时统计 |
+| `partest` | `inkling partest MODEL [128]` | 验证多流并发批处理（需配合 `--parallel`）的输出一致性与吞吐 |
+| `visiontest` | `inkling visiontest MODEL MMPROJ [400]` | 验证 `--mmproj` 视觉编码输出形状与数值精度，并统计不同分辨率编码耗时 |
+| `cpumoetest` | `inkling cpumoetest MODEL` | 验证分层 CPU MoE 卸载与 CUDA Graph 主机回调的数值一致性与耗时（未传 `--offload` 时默认 `.all`） |
+| `chaintest` | `inkling chaintest MODEL` | 验证链式投机解码短链 argmax 输出一致性 |
+| `kvstudy` | `inkling kvstudy MODEL [32768]` | 评测不同 KV Cache 量化配置在指定上下文位置上的 top-1 一致率 |
+| `gemmtest` | `inkling gemmtest MODEL` | 校验量化矩阵乘法核函数数值误差与延迟 |
+| `attnbench` | `inkling attnbench DEPTH [q6] [200]` | 测量指定上下文深度下的注意力核函数耗时与精度 |
+| `smoke` | `inkling smoke` | 运行基础核函数（含 AXPY 与 LoRA 核函数）无模型冒烟测试 |
+| `specbench` | `inkling specbench MODEL [4096]` | 评测不同草稿步长或树宽在指定深度下的投机解码吞吐 |
 | `codectest` | `inkling codectest MODEL [OUT_DIR]` | 校验 CPU 标量反量化与 CUDA 核函数反量化数值误差，并导出供 `tools/codec_oracle.py` 对比的数据 |
 | `cachetest` | `inkling cachetest MODEL` | 验证前缀复用（extension / snapshot / repeat）与采样种子可复现性 |
 | `validate` | `inkling validate MODEL DUMP [--prefill]` | 对照 `.npy` 参考导出目录计算逐位置 KL 散度与 top-1 一致率 |
@@ -108,13 +130,7 @@ inkling [--top-k 4..8] [--kv K[:V] | --kv-k K --kv-v V] COMMAND ...
 | `pack-3090` | `inkling pack-3090 INPUT.gguf OUTPUT.ink3090 [--profile=0\|1]` | 将 GGUF 打包为 `.ink3090` v1 离线格式（默认 `--profile=1`） |
 | `version` | `inkling version`（或 `-V` / `--version`） | 输出当前版本号 |
 
-### 投机解码参数说明
-
-- `--draft <dflash2_dir>`：加载 DFlash2 草稿模型目录（支持 `generate` 与 `bench`；`spectest` 中作为第二个位置参数传入）。
-- `--draft-tree <W>`：设置晶格树宽度 `W`（支持 `0..16`，`generate`/`bench` 默认为 `8`；设为 `0` 时切换回链式草稿模式）。
-- `--draft-n <N>`：设置链式模式下的草稿步长 `N`（支持 `1..7`，默认 `3`）。
-
-## 4. RTX 3090 (`sm_86`) 优化架构说明
+## 4. RTX 3090 (`sm_86`) 优化架构与纯 Zig 扩展能力
 
 ### 无损核心优化
 
@@ -136,11 +152,18 @@ inkling [--top-k 4..8] [--kv K[:V] | --kv-k K --kv-v V] COMMAND ...
 
 **精度边界说明**：实测表明 `--profile=1` 的二次低比特量化以及 `--top-k < 8` 的路由裁剪均会引入事实准确度退化与复杂逻辑推理失误。需要高准确度或生产级输出的场景应使用原 GGUF 无损路径（或 `--profile=0`）并保持默认 `--top-k 8`。
 
+### 纯 Zig 服务端与扩展能力
+
+- **OpenAI HTTP/SSE 服务端（`src/server/`）**：基于 Zig `0.17.1` `std.Io.net` 与 `std.http.Server` 实现，零外部 HTTP 框架依赖；支持 `GET/HEAD /health`、`GET/HEAD /v1/models`、`POST /v1/chat/completions`、`POST /v1/completions`；非 loopback 监听强制要求鉴权（`--api-key` 或显式 `--insecure-no-auth`）；支持 CORS opt-in（`--cors`）、请求体上限校验、SSE 流式输出与客户端断连取消、单流与 `--parallel 1..8` 批调度、`LoopGuard`、`ReasoningBudget` 与工具调用流式解析。
+- **纯 Zig 结构化输出约束解码（`src/server/structured.zig`）**：零 `llguidance` 依赖，支持 `response_format` 的 `text`、`json_object` 与 `json_schema`；覆盖 `type`、`properties`、`required`、`additionalProperties`、`items`、`enum`、`const`、`anyOf`、`oneOf`、本地 `$defs`/`definitions` `$ref`、`minItems`/`maxItems`、`minLength`/`maxLength`；在思考阶段不加约束，进入 `<|content_text|>` 后按 `u32` 词表位集掩码执行逐 token 约束。
+- **多模态视觉（`src/engine/image.zig` + `vision.zig`）**：纯 Zig 解码 PNG、Baseline JPEG、24/32-bit BMP 与 GIF 首帧，支持 `--mmproj`（`clip` / `inkling2v`）ViT 编码与服务端有上限图像嵌入缓存。
+- **LoRA / DSpark / CPU MoE Offload**：支持 llama.cpp 格式 GGUF LoRA（Q/K/V/O 目标张量，偶数 rank `<= 64`）、DSpark `.gguf` 草稿模型，以及基于常驻线程池、Zig `@Vector` SIMD 与 `cuLaunchHostFunc` CUDA Graph 回调的分层 CPU MoE 卸载。
+
 ## 5. 实测性能与正确性基线
 
 以下全部实测数据均在同一测试条件下采集：
 
-- **测试环境**：Linux，NVIDIA RTX 3090 24 GiB，驱动 `595.112.07` / CUDA `13.0.88`
+- **测试环境**：Linux（`cer3`），NVIDIA RTX 3090 24 GiB，驱动 `595.112.07` / CUDA `13.0.88`
 - **模型与配置**：`Inkling-2-Mini-Uncensored-AD-Q4_K.gguf`，`--kv q6`，`--ctx 131072`
 
 ### 无草稿性能对比（R0 Rust vs Zig 无损 vs 实验 `.ink3090` Profile 1）
@@ -181,23 +204,39 @@ inkling [--top-k 4..8] [--kv K[:V] | --kv-k K --kv-v V] COMMAND ...
   - 终版 `W=8` 在 6 题上的总生成耗时为 `10.34 s`，有效均值 `258.1 tok/s`；`W=12` 总生成耗时为 `11.34 s`，有效均值 `236.6 tok/s`。
   - 实验性 `.ink3090` Profile 1 与 `K < 8` 配置在该评测中出现事实或逻辑推理失误（得分为 `4/6` 至 `5/6`）。
 
+### 全功能与服务端真机验收（`cer3` RTX 3090）
+
+- **Live Zig `inkling serve`**：
+  - `/health` 返回 `200`；`/v1/models` 鉴权校验未带密钥返回 `401`、带有效密钥返回 `200`。
+  - 非流式与 SSE 流式输出均正常工作；`tools/server_smoke.py` 三轮工具调用全过。
+  - 单流与 4 槽 JSON Schema 约束输出均严格通过。
+  - 4 路并发请求（3 路 SSE + 1 路 JSON）全部返回 `200` 且零串话，合计吞吐 `252.3 tok/s`（`992 tok / 3.931 s`）；客户端断连取消后服务端正常恢复。
+- **多模态视觉（`mmproj-Inkling-2-Mini-Uncensored-F16.gguf`）**：
+  - `visiontest 400` 投影输出形状 `{2304, 100}`，与 Rust 参照实现抽样最大绝对差 `0.0004`（总和差 `0.0404%`）。
+  - 图像编码耗时：640×640 为 `22.9 ms`（Rust `38.5 ms`）、1280×1280 为 `97.9 ms`（Rust `132.6 ms`）、2560×2560 为 `723.2 ms`（Rust `848.4 ms`）。
+  - Live `tools/vision_smoke.py` 两轮通过：首轮耗时 `0.80 s`（准确识别图形与文字），次轮耗时 `0.43 s`（命中图像嵌入与 194 token 提示词缓存）。
+- **CLI GPU 扩展回归**：
+  - `smoke`：AXPY 与 LoRA 核函数测试 0 mismatch。
+  - `partest --parallel 4`：64/64 输出一致，吞吐 `260.3 tok/s`。
+  - `chaintest`：短链 argmax `19/19` 一致。
+  - `gemmtest`：最大数值误差 `9.537e-7`。
+  - `cpumoetest --offload 2`：CUDA Graph 内执行 16 次 CPU MoE 回调并完成校验。
+  - `attnbench`：数值误差 `0`。
+  - `kvstudy`：1,024 位置 `q6` 配置 top-1 一致率 `98.24%`。
+  - 无损 DFlash2 `W=8` 红黑树测试：`262.7 tok/s`（`256/256` token 完全匹配）。
+
 ## 6. 当前范围与限制
 
 ### Zig 端已覆盖能力
 
-- 单流文本生成（`generate`）、上下文深度基准测试（`bench`）、投机解码评测（`spectest`）与 GPU 分阶段剖析（`profile`）。
-- DFlash2 链式与晶格树单 Graph 投机解码。
-- GGUF 解析、o200k 分词、聊天模板渲染、KV 量化、编解码与提示词缓存验证，以及 `.ink3090` 离线打包。
+纯 Zig 实现已完整覆盖推理引擎、OpenAI 兼容服务端与全部 23 个 CLI 子命令，包括单流与多流（`--parallel 1..8`）推理、DFlash2 与 DSpark 投机解码、GGUF/LoRA/多模态视觉加载、JSON Schema 结构化输出约束、分层 CPU MoE 卸载、GPU 剖析、回归校准与 `.ink3090` 离线打包。
 
-### 保留于 Rust 参考实现（`crates/`）的功能
+### 已知边界与参照实现说明
 
-以下功能当前尚未迁移至 Zig 宿主实现，仍保留于 `crates/` 目录下的 Rust 原版引擎中：
-
-- `serve`：OpenAI 兼容 HTTP/SSE 服务端与基于 `llguidance` 的结构化输出约束。
-- 视觉多模态输入（`--mmproj`）。
-- LoRA 适配器加载（`--lora`）。
-- 多流批处理并行（`--parallel`）。
-- 专家权重 CPU offload（低显存 GPU 混合推理）。
+- **图像解码边界**：纯 Zig 图像解码当前支持 PNG、Baseline JPEG、24/32-bit BMP 与 GIF 首帧，不支持 WebP 与渐进式 JPEG。
+- **结构化输出边界**：纯 Zig JSON Schema 引擎覆盖常用 Schema 关键字子集（`type`、`properties`、`required`、`additionalProperties`、`items`、`enum`、`const`、`anyOf`、`oneOf`、本地 `$defs`/`definitions` `$ref`、`minItems`/`maxItems`、`minLength`/`maxLength`），不等价于完整 `llguidance` 任意正则或 CFG 语法。
+- **CPU Offload 组合限制**：CPU MoE offload 不与 `--parallel`（多流批处理）、`--draft`（投机解码）或 `.ink3090` 打包模型同时启用。
+- **上游参照实现**：`crates/` 目录保留作上游 Rust + CUDA 参照实现。
 
 ## 上游来源与许可证
 

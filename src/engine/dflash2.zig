@@ -351,6 +351,10 @@ pub const Draft = struct {
         return df;
     }
 
+    pub fn snapMargin(self: *const Draft, n_ctx: usize) usize {
+        return if (self.cap >= n_ctx + BLOCK) std.math.maxInt(usize) else self.cap - WINDOW - BLOCK;
+    }
+
     pub fn deinit(self: *Draft) void {
         if (self.graph) |*graph| graph.deinit();
         if (self.timeline) |*timeline| timeline.deinit();
@@ -449,7 +453,7 @@ pub const Draft = struct {
         const rows = self.options.rows();
         const nv = e.cfg.n_vocab;
         try project(e, e.w.output, e.pre.fq.at(0), self.target_logits, nv, D, rows);
-        try g.launch(.ink_softcap, ceil(rows * nv, 256), 256, &.{ p(self.target_logits), i(rows * nv), f(e.cfg.final_softcap) });
+        if (e.cfg.final_softcap > 0) try g.launch(.ink_softcap, ceil(rows * nv, 256), 256, &.{ p(self.target_logits), i(rows * nv), f(e.cfg.final_softcap) });
         try profile.mark(prof, .tree_lm_head);
         try g.launch(.ink_tree_verify_commit, 1, 1024, &.{
             p(self.target_logits),                            i(nv),          i(e.cfg.n_vocab_unpadded), p(sparams), p(self.state), p(e.hist.devPtr()),

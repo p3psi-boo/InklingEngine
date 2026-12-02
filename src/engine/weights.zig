@@ -1,3 +1,5 @@
+const lora = @import("lora.zig");
+const cpu_moe = @import("cpu_moe.zig");
 const std = @import("std");
 const core = @import("core");
 const cuda = @import("cuda");
@@ -154,6 +156,10 @@ pub const Weights = struct {
     allocator: std.mem.Allocator,
     bufs: std.ArrayList(cuda.DevBuf) = .empty,
     pinned_embd: ?cuda.HostMapped = null,
+    lora_adapter: ?lora.Uploaded = null,
+    cpu_layers: ?[]?cpu_moe.CpuLayer = null,
+    host_experts: std.ArrayList(cuda.HostMapped) = .empty,
+    host_scales: std.ArrayList([]const f32) = .empty,
     bytes: usize = 0,
     layers: []LayerW,
     token_embd: u64 = 0,
@@ -165,18 +171,29 @@ pub const Weights = struct {
     output_res_query: u64 = 0,
 
     pub fn deinit(self: *Weights) void {
+        if (self.lora_adapter) |*adapter| adapter.deinit();
+        if (self.cpu_layers) |layers| self.allocator.free(layers);
+        for (self.host_experts.items) |*buf| buf.deinit();
+        self.host_experts.deinit(self.allocator);
+        for (self.host_scales.items) |scales| self.allocator.free(scales);
+        self.host_scales.deinit(self.allocator);
         if (self.pinned_embd) |*b| b.deinit();
         for (self.bufs.items) |*b| b.deinit();
         self.bufs.deinit(self.allocator);
         self.allocator.free(self.layers);
     }
 
-    pub fn load(gpu: *cuda.Gpu, model: *const Model, cfg: *const core.Config, env: *const std.process.Environ.Map) !Weights {
+    pub fn load(gpu: *cuda.Gpu, model: *const Model, cfg: *const core.Config, env: *const std.process.Environ.Map, on_cpu: []const bool, adapter: ?*const lora.Lora) !Weights {
         const allocator = gpu.allocator;
         const g = &model.gguf;
         const ink_file = if (model.ink_file) |*file| file else null;
         var w: Weights = .{ .allocator = allocator, .layers = try allocator.alloc(LayerW, cfg.n_phys) };
         errdefer w.deinit();
+        if (std.mem.countScalar(bool, on_cpu, true) != 0) {
+            if (ink_file != null) return error.PackedModelDoesNotSupportCpuOffload;
+            w.cpu_layers = try allocator.alloc(?cpu_moe.CpuLayer, cfg.n_phys);
+            @memset(w.cpu_layers.?, null);
+        }
         const copy = gpu.copy_stream.?;
         var staging: [2]cuda.HostMapped = undefined;
         var events: [2]cuda.Event = undefined;
@@ -265,8 +282,16 @@ pub const Weights = struct {
                     if (g.tensor(try std.fmt.bufPrint(&key, "blk.{d}." ++ suffix, .{idx + 1}))) |t| g.adviseWillNeed(t) catch {};
                 }
             }
-            const gate_up = try loader.experts("ffn_gate_up_exps.weight", "ffn_gate_up_exps.scale");
-            const down = try loader.experts("ffn_down_exps.weight", "ffn_down_exps.scale");
+            const gate_up, const down = if (on_cpu[idx]) experts: {
+                const gu, const gu_cpu, const gu_scale = try loader.hostExpert("ffn_gate_up_exps.weight", "ffn_gate_up_exps.scale");
+                const dn, const dn_cpu, const dn_scale = try loader.hostExpert("ffn_down_exps.weight", "ffn_down_exps.scale");
+                if (gu_cpu.experts != cfg.n_expert or dn_cpu.experts != cfg.n_expert) return error.BadExpertTensor;
+                w.cpu_layers.?[idx] = .{ .gate_up = gu_cpu, .down = dn_cpu, .gu_scale = gu_scale, .down_scale = dn_scale };
+                break :experts .{ gu, dn };
+            } else .{
+                try loader.experts("ffn_gate_up_exps.weight", "ffn_gate_up_exps.scale"),
+                try loader.experts("ffn_down_exps.weight", "ffn_down_exps.scale"),
+            };
             if ((gate_up.fmt == .q3_3090) != (down.fmt == .q3_3090)) return error.MixedPackedExpertFormats;
             const sp = [_][]const u8{ "attn_sink_proj.weight", "attn_k_conv_proj.weight", "attn_v_conv_proj.weight" };
             _ = try g.require(loader.name(sp[0]));
@@ -339,6 +364,7 @@ pub const Weights = struct {
         w.output_res_query = try loader.raw("output_res_query.weight");
         if (ink_file == null) for (g.tensors) |*t| g.adviseDontNeed(t) catch {};
         try copy.sync();
+        if (adapter) |a| w.lora_adapter = try a.uploadToGpu(gpu, allocator);
         return w;
     }
 };
@@ -509,6 +535,55 @@ const Loader = struct {
         }
         if (fused) return .{ .{ try self.q8(&ts), .{}, .{} }, 1 };
         return .{ .{ try self.mat(ts[0].name), try self.mat(ts[1].name), try self.mat(ts[2].name) }, 3 };
+    }
+
+    fn hostExpert(self: *Loader, key: []const u8, scale_key: []const u8) !struct { ExpM, cpu_moe.CpuExp, ?[]const f32 } {
+        const t = try self.g.require(self.name(key));
+        if (t.dims.len != 3) return error.BadExpertTensor;
+        const k: usize = @intCast(t.dims[0]);
+        const rows: usize = @intCast(t.dims[1]);
+        const ne: usize = @intCast(t.dims[2]);
+        const data = self.g.data(t);
+        const allocator = self.w.allocator;
+        const fmt: ExpertFmt = switch (t.ty) {
+            .q8_0 => .q8_0,
+            .nvfp4 => .nvfp4,
+            else => .{ .native = t.ty.id() },
+        };
+        const qs_len = switch (fmt) {
+            .q8_0 => rows * ne * k,
+            .nvfp4 => rows * ne * (k / 2),
+            else => data.len,
+        };
+        if (qs_len > data.len) return error.BadExpertTensor;
+        try self.w.host_experts.ensureUnusedCapacity(allocator, 1);
+        const buf = try self.copy.gpu.allocHostMappedUninit(data.len + NATIVE_PAD);
+        self.w.host_experts.appendAssumeCapacity(buf);
+        const bytes = buf.host[0..buf.bytes];
+        const quant = bytes[0..qs_len];
+        const scales = bytes[qs_len..data.len];
+        @memset(bytes[data.len..], 0);
+        switch (fmt) {
+            .q8_0 => try repack.q8SoaInto(self.pool, data, rows * ne, k, quant, scales),
+            .nvfp4 => try repack.nvfp4SoaInto(self.pool, data, rows * ne, k, quant, scales),
+            else => self.pool.copyBytes(quant, data),
+        }
+        const cpu = try cpu_moe.CpuExp.init(quant, scales, fmt, rows, k);
+        var device: ExpM = .{
+            .qs = buf.devPtr(),
+            .sc = if (scales.len == 0) 0 else buf.devPtr() + quant.len,
+            .scale = 0,
+            .fmt = fmt,
+        };
+        const scale_name = self.name(scale_key);
+        const expert_scales = if (self.g.tensor(scale_name) != null) blk: {
+            try self.w.host_scales.ensureUnusedCapacity(allocator, 1);
+            const values = try f32Rows(allocator, self.g, scale_name);
+            self.w.host_scales.appendAssumeCapacity(values);
+            device.scale = try self.put(std.mem.sliceAsBytes(values));
+            break :blk values;
+        } else null;
+        return .{ device, cpu, expert_scales };
     }
 
     fn experts(self: *Loader, key: []const u8, scale_key: []const u8) !ExpM {

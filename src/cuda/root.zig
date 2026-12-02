@@ -75,6 +75,12 @@ pub const Kernel = enum {
 
     ink_advance_prompt,
     ink_apply_mask,
+    ink_apply_mask_rows,
+    ink_sample_rows,
+    ink_conv_commit,
+    ink_conv_state_m,
+    ink_spec_steps,
+    ink_moe_export,
     ink_argmax,
     ink_attn_chain,
     ink_attn_tree,

@@ -31,14 +31,21 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = b.path("src/engine/root.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = target.result.os.tag == .linux,
         .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda } },
+    });
+    const server = b.addModule("server", .{
+        .root_source_file = b.path("src/server/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "engine", .module = engine } },
     });
     const cli = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = target.result.os.tag == .linux,
-        .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda }, .{ .name = "engine", .module = engine } },
+        .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda }, .{ .name = "engine", .module = engine }, .{ .name = "server", .module = server } },
     });
     const options = b.addOptions();
     const manifest: struct {
@@ -53,8 +60,15 @@ pub fn build(b: *std.Build) !void {
     cli.addAnonymousImport("bench_corpus", .{ .root_source_file = b.path("tests/data/prompt_long.txt") });
     b.installArtifact(b.addExecutable(.{ .name = "inkling", .root_module = cli }));
 
-    const core_tests = b.addTest(.{ .name = "inkling-core", .root_module = core });
-    b.step("test-core", "Run Inkling core checks").dependOn(&b.addRunArtifact(core_tests).step);
+    const test_core = b.step("test-core", "Run Inkling core and module checks");
+    const test_engine = b.step("test-engine", "Run Inkling engine and CUDA checks");
+    const test_server = b.step("test-server", "Run Inkling HTTP, protocol and structured output checks");
+    test_core.dependOn(test_engine);
+    test_core.dependOn(test_server);
+    test_core.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "inkling-core", .root_module = core })).step);
+    test_engine.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "inkling-engine", .root_module = engine })).step);
+    test_engine.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "inkling-cuda", .root_module = cuda })).step);
+    test_server.dependOn(&b.addRunArtifact(b.addTest(.{ .name = "inkling-server", .root_module = server })).step);
 }
 
 fn compileKernels(b: *std.Build, archs: []const u8, verbose: bool) !std.Build.LazyPath {

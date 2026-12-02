@@ -6,12 +6,18 @@ const weights = @import("weights.zig");
 const prefill = @import("prefill.zig");
 const dflash2 = @import("dflash2.zig");
 const profile = @import("profile.zig");
+const lora = @import("lora.zig");
+const vision_mod = @import("vision.zig");
+const dspark = @import("dspark.zig");
+const offload = @import("offload.zig");
+const cpu_moe = @import("cpu_moe.zig");
+const parallel = @import("parallel.zig");
 
 const Allocator = std.mem.Allocator;
 const Env = std.process.Environ.Map;
 const F32 = @sizeOf(f32);
-const PEN_RING = 1024;
-const LOOKAHEAD = 3;
+pub const PEN_RING = 1024;
+const LOOKAHEAD: usize = 3;
 const ATTN_SPLITS_MAX = 64;
 const SHALLOW_SPLITS = 4;
 const VRAM_FIXED = 1408 << 20;
@@ -112,6 +118,34 @@ pub const TokenCallback = struct {
     call: *const fn (*anyopaque, u32) anyerror!bool,
 };
 
+pub const Steer = struct {
+    ctx: ?*anyopaque = null,
+    mask: ?*const fn (?*anyopaque, []u32) anyerror!bool = null,
+    exact: ?*const fn (?*anyopaque) bool = null,
+};
+
+pub const TokenFn = *const fn (?*anyopaque, u32) anyerror!bool;
+
+const SteeredCallback = struct {
+    ctx: ?*anyopaque,
+    cb: TokenFn,
+
+    fn call(context: *anyopaque, token: u32) anyerror!bool {
+        const self: *const SteeredCallback = @ptrCast(@alignCast(context));
+        return self.cb(self.ctx, token);
+    }
+};
+pub const EMBED_TOKEN_BASE: u32 = 0x8000_0000;
+pub const ImagePlacement = struct { pos: usize, embed: vision_mod.ImageEmbed };
+
+pub const LoadOptions = struct {
+    n_streams: usize = 1,
+    lora_path: ?[]const u8 = null,
+    offload: offload.OffloadMode = .off,
+};
+
+pub const Generation = struct { []u32, usize };
+
 pub const Capture = struct {
     context: *anyopaque,
     call: *const fn (*anyopaque, usize, *const Engine) anyerror!void,
@@ -207,12 +241,23 @@ pub const Projection = struct {
     ldy: usize,
 };
 
-const Slot = struct {
+pub const Slot = struct {
     k: cuda.DevBuf,
     v: cuda.DevBuf,
     conv: cuda.DevBuf,
     kv_cap: usize,
     kv_fmt: i32,
+
+    pub fn stream(self: Slot, index: usize, n: usize) Slot {
+        var view = self;
+        inline for (.{ "k", "v", "conv" }) |name| {
+            const full = @field(self, name);
+            const part = &@field(view, name);
+            part.bytes = full.bytes / n;
+            part.address = full.sliceOffset(index * part.bytes);
+        }
+        return view;
+    }
 };
 
 const Act = struct {
@@ -257,7 +302,7 @@ const Act = struct {
     mask: cuda.DevBuf,
     snap: cuda.DevBuf,
 
-    fn init(b: *Buffers, cfg: *const core.Config, n_ctx: usize, conv_floats: usize) !Act {
+    fn init(b: *Buffers, cfg: *const core.Config, n_ctx: usize, conv_floats: usize, n_streams: usize) !Act {
         const d = cfg.n_embd;
         const qd = cfg.n_head * cfg.head_dim;
         const kvw = cfg.n_head_kv * cfg.head_dim;
@@ -301,8 +346,8 @@ const Act = struct {
             .sparams = try b.alloc(@sizeOf(Sampling)),
             .pen_ring = try b.floats(PEN_RING),
             .mask_on = try b.floats(1),
-            .mask = try b.floats(ceil(cfg.n_vocab, 32)),
-            .snap = try b.floats(cfg.nSlots() * conv_floats),
+            .mask = try b.floats(ceil(cfg.n_vocab_unpadded, 32)),
+            .snap = try b.floats(n_streams * cfg.nSlots() * conv_floats),
         };
     }
 };
@@ -325,6 +370,110 @@ pub const DraftStats = struct {
     seconds: f64,
 };
 
+pub const StreamState = struct {
+    tokens: std.ArrayList(u64) = .empty,
+    snap_tokens: std.ArrayList(u64) = .empty,
+    graphs: [std.enums.values(Tail).len]?cuda.Graph = @splat(null),
+
+    fn deinit(self: *StreamState, allocator: Allocator) void {
+        for (&self.graphs) |*entry| if (entry.*) |*graph| graph.deinit();
+        self.tokens.deinit(allocator);
+        self.snap_tokens.deinit(allocator);
+    }
+};
+
+pub const CpuOffload = struct {
+    moe: *cpu_moe.CpuMoe,
+    exchange: cuda.HostMapped,
+    callbacks: []cpu_moe.HostCb,
+    groups: [2]cuda.DevBuf,
+    ready: [2]cuda.Event,
+    consumed: [2]cuda.Event,
+    host_bytes: usize,
+    n_layers: usize,
+
+    fn init(b: *Buffers, cfg: *const core.Config, w: *const weights.Weights, plan: offload.Plan, env: *const Env, top_k: u4) !CpuOffload {
+        const gpu = b.gpu;
+        const allocator = gpu.allocator;
+        const moe = try cpu_moe.CpuMoe.init(allocator, w.cpu_layers.?, .{
+            .features = cfg.n_ff_exp,
+            .beta = cfg.situ_beta,
+            .linear_beta = cfg.situ_linear_beta,
+            .top_k = top_k,
+            .threads = envInt(usize, env, "INKLING_CPU_THREADS", cpu_moe.defaultThreads()),
+        });
+        errdefer moe.deinit();
+        var exchange = try gpu.allocHostMapped(@sizeOf(cpu_moe.MoeIo));
+        errdefer exchange.deinit();
+        const callbacks = try allocator.alloc(cpu_moe.HostCb, cfg.n_phys);
+        errdefer allocator.free(callbacks);
+        for (callbacks, 0..) |*cb, phys| cb.* = .{ .moe = moe, .io = @ptrCast(exchange.host), .layer = phys };
+
+        const groups = [2]cuda.DevBuf{ try b.alloc(plan.group_bytes), try b.alloc(plan.group_bytes) };
+        var events: [4]cuda.Event = undefined;
+        var created: usize = 0;
+        errdefer for (events[0..created]) |*event| event.deinit();
+        for (&events) |*event| {
+            event.* = try gpu.createEvent();
+            created += 1;
+        }
+        return .{
+            .moe = moe,
+            .exchange = exchange,
+            .callbacks = callbacks,
+            .groups = groups,
+            .ready = events[0..2].*,
+            .consumed = events[2..4].*,
+            .host_bytes = plan.host_bytes,
+            .n_layers = plan.nCpu(),
+        };
+    }
+
+    fn deinit(self: *CpuOffload, allocator: Allocator) void {
+        for (&self.ready) |*event| event.deinit();
+        for (&self.consumed) |*event| event.deinit();
+        allocator.free(self.callbacks);
+        self.moe.deinit();
+        self.exchange.deinit();
+    }
+};
+
+const DSparkRuntime = struct {
+    model: dspark.DSpark,
+    history: cuda.DevBuf,
+    steps: cuda.DevBuf,
+    ring: cuda.DevBuf,
+    picks: cuda.HostMapped,
+    width: usize = 3,
+    graphs: [dspark.MAX_DRAFT + 1]?cuda.Graph = @splat(null),
+
+    fn init(e: *const Engine, path: []const u8) !DSparkRuntime {
+        const gpu = e.gpu;
+        var model = try dspark.DSpark.load(e, path);
+        errdefer model.deinit();
+        var history = try gpu.allocUninit(e.slots.len * (dspark.MAX_DRAFT + 1) * (2 * e.cfg.n_head_kv * e.cfg.head_dim + 2 * e.cfg.n_embd) * F32);
+        errdefer history.deinit();
+        var steps = try gpu.allocUninit((dspark.MAX_DRAFT + 1) * 4 * F32);
+        errdefer steps.deinit();
+        var ring = try gpu.allocUninit(PEN_RING * F32);
+        errdefer ring.deinit();
+        return .{ .model = model, .history = history, .steps = steps, .ring = ring, .picks = try gpu.allocHostMapped(dspark.MAX_DRAFT * F32) };
+    }
+
+    fn deinit(self: *DSparkRuntime) void {
+        for (&self.graphs) |*entry| if (entry.*) |*graph| graph.deinit();
+        self.picks.deinit();
+        self.ring.deinit();
+        self.steps.deinit();
+        self.history.deinit();
+        self.model.deinit();
+    }
+};
+
+fn envInt(comptime T: type, env: *const Env, name: []const u8, fallback: T) T {
+    return std.fmt.parseInt(T, env.get(name) orelse return fallback, 10) catch fallback;
+}
+
 pub const Engine = struct {
     gpu: *cuda.Gpu,
     cfg: core.Config,
@@ -332,6 +481,14 @@ pub const Engine = struct {
     env: *const Env,
     schedule: []core.Pass,
     slots: []Slot,
+    slot_bufs: []Slot,
+    streams: []StreamState,
+    stream: usize = 0,
+    par: parallel.Buffers,
+    cpu: ?CpuOffload,
+    vision_model: ?vision_mod.Vision = null,
+    ds: ?DSparkRuntime = null,
+    draft_ready: bool = false,
     n_ctx: usize,
     bufs: Buffers,
     act: Act,
@@ -340,7 +497,6 @@ pub const Engine = struct {
     draft_stats: ?DraftStats = null,
     pre: prefill.PrefillBufs,
     use_graph: bool,
-    graphs: [std.enums.values(Tail).len]?cuda.Graph = @splat(null),
     moe_blocks: u32,
     moe_ad_blocks: u32,
     moe_3090_blocks: u32,
@@ -348,10 +504,12 @@ pub const Engine = struct {
     attn_splits: u32,
     moe_tl: ?cuda.DevBuf,
     moe_b_tl: ?cuda.DevBuf,
-    tokens: std.ArrayList(u32) = .empty,
-    snap_tokens: std.ArrayList(u32) = .empty,
 
-    pub fn load(allocator: Allocator, io: std.Io, model: []const u8, n_ctx: usize, kv: KvPair, env: *const Env, top_k: u4) !Engine {
+    pub fn load(allocator: Allocator, io: std.Io, model: []const u8, context: usize, kv: KvPair, env: *const Env, top_k: u4, options: LoadOptions) !Engine {
+        const n_streams = options.n_streams;
+        if (n_streams == 0 or n_streams > parallel.MAX_STREAMS) return error.InvalidStreamCount;
+        if (top_k == 0 or top_k > 8) return error.InvalidExpertCount;
+        const n_ctx = context / n_streams;
         var source = try weights.Model.open(allocator, io, model);
         defer source.deinit(io);
         const gguf = &source.gguf;
@@ -363,6 +521,9 @@ pub const Engine = struct {
             cfg.n_vocab > std.math.maxInt(i32) or cfg.gate_rank == 0 or cfg.n_swa == 0) return error.InvalidModelDimensions;
         if (n_ctx < 1024 or n_ctx > cfg.context_length or n_ctx > std.math.maxInt(i32)) return error.InvalidContextLength;
 
+        var adapter = if (options.lora_path) |path| try lora.Lora.open(allocator, io, path, .{ .base = gguf, .n_phys = cfg.n_phys }) else null;
+        defer if (adapter) |*a| a.deinit();
+
         const schedule = try cfg.schedule(allocator);
         errdefer allocator.free(schedule);
         const gpu = try cuda.Gpu.init(allocator, io, 0, core.fatbin, true);
@@ -372,12 +533,19 @@ pub const Engine = struct {
 
         const slots = try allocator.alloc(Slot, schedule.len);
         errdefer allocator.free(slots);
+        const slot_bufs = try allocator.alloc(Slot, schedule.len);
+        errdefer allocator.free(slot_bufs);
+        const streams = try allocator.alloc(StreamState, n_streams);
+        errdefer allocator.free(streams);
+        @memset(streams, .{});
         const swa_cap = @min(cfg.n_swa + prefill.PREFILL_CHUNK, n_ctx);
         const swa_stride = cfg.n_head_kv * KvType.f16.headBytes();
         const conv_floats = 3 * (2 * cfg.n_head_kv * cfg.head_dim + 2 * cfg.n_embd);
-        var need = kvBytesPerToken(&cfg, kv.k, kv.v) * n_ctx + VRAM_FIXED;
+        var need = kvBytesPerToken(&cfg, kv.k, kv.v) * n_ctx * n_streams + VRAM_FIXED;
+        need += (n_streams - 1) * 2 * slots.len * conv_floats * F32;
+        if (adapter) |*a| need += a.bytes() + a.scratchBytes();
         for (schedule) |pass| {
-            if (cfg.is_swa[pass.phys]) need += 2 * swa_cap * swa_stride;
+            if (cfg.is_swa[pass.phys]) need += 2 * n_streams * swa_cap * swa_stride;
         }
         if (source.ink_file) |file| {
             need += file.slab.len;
@@ -385,25 +553,35 @@ pub const Engine = struct {
             if (!(weights.embedOnHost(env) and std.mem.eql(u8, t.name, "token_embd.weight"))) need += t.n_bytes;
             if (t.ty == .q4_k and t.dims.len == 3 and !env.contains("INKLING_NO_SPLIT")) need += t.n_bytes / 144 * 4;
         }
-        if (!env.contains("INKLING_SKIP_VRAM_CHECK") and (try gpu.freeVram()) < need + VRAM_MARGIN)
+        const vram = try gpu.vram();
+        const free = try offload.effectiveFreeVram(env, vram.free, vram.total);
+        const plan = try offload.plan(allocator, io, env, gguf, &cfg, need, free, VRAM_MARGIN, options.offload);
+        defer plan.deinit(allocator);
+        if (n_streams > 1 and plan.nCpu() != 0) return error.ParallelNeedsGpuExperts;
+        if (!env.contains("INKLING_SKIP_VRAM_CHECK") and free < plan.vram_need + VRAM_MARGIN)
             return error.InsufficientVram;
-        var w = try weights.Weights.load(gpu, &source, &cfg, env);
+
+        var w = try weights.Weights.load(gpu, &source, &cfg, env, plan.on_cpu, if (adapter) |*a| a else null);
         errdefer w.deinit();
+        var cpu = if (w.cpu_layers != null) try CpuOffload.init(&bufs, &cfg, &w, plan, env, top_k) else null;
+        errdefer if (cpu) |*c| c.deinit(allocator);
 
         for (schedule) |pass| {
             const swa = cfg.is_swa[pass.phys];
             const cap = if (swa) swa_cap else n_ctx;
             const fk: KvType = if (swa) .f16 else kv.k;
             const fv: KvType = if (swa) .f16 else kv.v;
-            slots[pass.slot] = .{
-                .k = try bufs.alloc(cap * cfg.n_head_kv * fk.headBytes()),
-                .v = try bufs.alloc(cap * cfg.n_head_kv * fv.headBytes()),
-                .conv = try bufs.floats(conv_floats),
+            slot_bufs[pass.slot] = .{
+                .k = try bufs.alloc(n_streams * cap * cfg.n_head_kv * fk.headBytes()),
+                .v = try bufs.alloc(n_streams * cap * cfg.n_head_kv * fv.headBytes()),
+                .conv = try bufs.floats(n_streams * conv_floats),
                 .kv_cap = cap,
                 .kv_fmt = @backingInt(fk) | (@as(i32, @backingInt(fv)) << 4),
             };
+            slots[pass.slot] = slot_bufs[pass.slot].stream(0, n_streams);
         }
-        const act = try Act.init(&bufs, &cfg, n_ctx, conv_floats);
+        const act = try Act.init(&bufs, &cfg, n_ctx, conv_floats, n_streams);
+        const par = try parallel.Buffers.init(&bufs, &cfg, n_streams);
         var hist = try gpu.allocHostMapped(n_ctx * @sizeOf(i32));
         errdefer hist.deinit();
         const moe_mode = env.get("INKLING_MOE") orelse "";
@@ -442,6 +620,10 @@ pub const Engine = struct {
             .w = w,
             .schedule = schedule,
             .slots = slots,
+            .slot_bufs = slot_bufs,
+            .streams = streams,
+            .par = par,
+            .cpu = cpu,
             .n_ctx = n_ctx,
             .bufs = bufs,
             .act = act,
@@ -461,23 +643,209 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         const allocator = self.gpu.allocator;
         self.gpu.sync() catch {};
-        for (&self.graphs) |*slot| {
-            if (slot.*) |*graph| graph.deinit();
-        }
+        self.gpu.copy_stream.?.sync() catch {};
+        self.par.deinit();
+        for (self.streams) |*stream| stream.deinit(allocator);
         if (self.draft) |*draft| draft.deinit();
+        if (self.ds) |*ds| ds.deinit();
+        if (self.cpu) |*cpu| cpu.deinit(allocator);
+        if (self.vision_model) |*vision_model| vision_model.deinit();
         self.hist.deinit();
         self.bufs.deinit();
         self.w.deinit();
-        self.tokens.deinit(allocator);
-        self.snap_tokens.deinit(allocator);
+        allocator.free(self.streams);
         allocator.free(self.schedule);
         allocator.free(self.slots);
+        allocator.free(self.slot_bufs);
         self.cfg.deinit(allocator);
         self.gpu.deinit();
     }
 
-    fn envInt(comptime T: type, env: *const Env, name: []const u8, fallback: T) T {
-        return std.fmt.parseInt(T, env.get(name) orelse return fallback, 10) catch fallback;
+    pub const nStreams = parallel.nStreams;
+    pub const selectStream = parallel.selectStream;
+    pub const parBegin = parallel.begin;
+    pub const parMask = parallel.mask;
+    pub const parReusable = parallel.reusable;
+    pub const parRoom = parallel.room;
+    pub const parStep = parallel.step;
+
+    pub fn offloadSummary(self: *const Engine) !?[]u8 {
+        const cpu = if (self.cpu) |*c| c else return null;
+        var line: std.Io.Writer.Allocating = .init(self.gpu.allocator);
+        errdefer line.deinit();
+        try line.writer.print("CPU offload: {d} of {d} MoE layers, {d:.1} GiB, {d} threads, {s}; layers", .{
+            cpu.n_layers, self.cfg.n_phys, @as(f64, @floatFromInt(cpu.host_bytes)) / (1 << 30), cpu.moe.threads(), cpu.moe.simd(),
+        });
+        for (cpu.moe.layers, 0..) |layer, index| if (layer != null) try line.writer.print(" {d}", .{index});
+        return try line.toOwnedSlice();
+    }
+
+    pub fn cpuMoeStats(self: *const Engine) ?struct { calls: u64, mean_us: f64 } {
+        const cpu = if (self.cpu) |*c| c else return null;
+        const calls = cpu.moe.calls.load(.monotonic);
+        const nanos: f64 = @floatFromInt(cpu.moe.nanos.load(.monotonic));
+        return .{ .calls = calls, .mean_us = nanos / @as(f64, @floatFromInt(@max(1, calls))) / 1000 };
+    }
+
+    fn checkCpu(self: *const Engine) !void {
+        if (self.cpu) |*cpu| if (cpu.moe.failed.swap(false, .acq_rel)) return error.CpuMoeExecutionFailed;
+    }
+
+    pub fn benchCpuMoe(self: *const Engine, layer: usize, iters: usize) !struct { us: f64, gbs: f64, raw_gbs: f64 } {
+        const cpu = if (self.cpu) |*c| c else return error.NoCpuOffload;
+        const result = try cpu.moe.bench(layer, iters);
+        return .{ .us = result.us, .gbs = result.gbs, .raw_gbs = result.raw_gbs };
+    }
+
+    pub const CpuMoeComparison = struct { layer: usize, relative_rms: f32, max_abs: f32 };
+
+    pub fn testCpuMoe(self: *const Engine, trials: usize) ![]CpuMoeComparison {
+        const cpu = if (self.cpu) |*c| c else return error.NoCpuOffload;
+        if (trials == 0) return error.InvalidTrialCount;
+        const gpu = self.gpu;
+        const cfg = &self.cfg;
+        const allocator = gpu.allocator;
+        const out = try allocator.alloc(CpuMoeComparison, cpu.n_layers);
+        errdefer allocator.free(out);
+        var b: Buffers = .{ .gpu = gpu };
+        defer b.deinit();
+        const d = cfg.n_embd;
+        const k = self.top_k;
+        const features = cfg.n_ff_exp;
+        const hq = try Q8.init(&b, @as(usize, k) * features, 16);
+        const conv = (try b.floats(4 * d)).ptr();
+        const state = (try b.floats(3 * d)).ptr();
+        const result = (try b.floats(d)).ptr();
+        const input = (try b.alloc(@offsetOf(cpu_moe.MoeIo, "y"))).ptr();
+        var prng = std.Random.DefaultPrng.init(0x9e3779b97f4a7c15);
+        const rng = prng.random();
+        var index: usize = 0;
+        for (cpu.moe.layers, 0..) |layer, j| {
+            if (layer == null) continue;
+            const lw = self.w.layers[j];
+            const gate, const threads = lw.gate_up.fmt.gateUpKernel();
+            var diff: f64 = 0;
+            var magnitude_sq: f64 = 0;
+            var mag: f32 = 0;
+            for (0..trials) |_| {
+                var io: cpu_moe.MoeIo = std.mem.zeroes(cpu_moe.MoeIo);
+                rng.bytes(std.mem.asBytes(&io.xq));
+                for (&io.xd) |*scale| scale.* = 0.0001 + rng.float(f32) * 0.01;
+                for (io.sel[0..k], io.wts[0..k], 0..) |*choice, *wt, n| {
+                    while (true) {
+                        choice.* = i(rng.uintLessThan(usize, cfg.n_expert)).I32;
+                        if (std.mem.indexOfScalar(i32, io.sel[0..n], choice.*) == null) break;
+                    }
+                    wt.* = 0.05 + rng.float(f32) * 0.3;
+                }
+                try self.write(input, std.mem.asBytes(&io)[0..@offsetOf(cpu_moe.MoeIo, "y")]);
+                try gpu.memsetZero(result, d * F32);
+                try gpu.launch2D(gate, .{ u(features / 16), k }, threads, &.{
+                    lw.gate_up.kernel(), p(input),      p(input + @offsetOf(cpu_moe.MoeIo, "xd")), p(input + @offsetOf(cpu_moe.MoeIo, "sel")),
+                    p(hq.q.ptr()),       p(hq.d.ptr()), f(cfg.situ_beta),                          f(cfg.situ_linear_beta),
+                });
+                try gpu.launch(lw.down.fmt.downKernel(), u(d / 8), 256, &.{
+                    lw.down.kernel(),                           p(hq.q.ptr()), p(hq.d.ptr()), p(input + @offsetOf(cpu_moe.MoeIo, "sel")),
+                    p(input + @offsetOf(cpu_moe.MoeIo, "wts")), p(conv),       p(state),      p(result),
+                    p(0),                                       i(k),
+                });
+                const reference = try gpu.readF32(result, d);
+                defer allocator.free(reference);
+                try cpu.moe.run(j, &io);
+                for (&io.y, reference) |actual, gpu_out| {
+                    const expected = gpu_out * @sqrt(@as(f32, 5));
+                    const delta: f64 = actual - expected;
+                    diff += delta * delta;
+                    magnitude_sq += @as(f64, expected) * expected;
+                    mag = @max(mag, @abs(expected));
+                }
+            }
+            out[index] = .{ .layer = j, .relative_rms = @floatCast(@sqrt(diff / @max(magnitude_sq, 1e-30))), .max_abs = mag };
+            index += 1;
+        }
+        return out;
+    }
+
+    pub fn testGemm(self: *const Engine, layer: usize, rows: usize, reps: usize) !struct { max_error: f32, max_abs: f32, ms: f64 } {
+        if (layer >= self.w.layers.len) return error.InvalidLayerIndex;
+        if (rows == 0 or rows > prefill.PREFILL_CHUNK or reps == 0) return error.InvalidGemmSize;
+        const gpu = self.gpu;
+        const cfg = &self.cfg;
+        const allocator = gpu.allocator;
+        var b: Buffers = .{ .gpu = gpu };
+        defer b.deinit();
+        const d = cfg.n_embd;
+        const kvw = cfg.n_head_kv * cfg.head_dim;
+        const qs = 2 * cfg.n_head * cfg.head_dim + cfg.n_head * cfg.n_rel;
+        const n = qs + 2 * kvw;
+        const input = try Q8.init(&b, rows * d, 32);
+        const actual = try b.floats(rows * n);
+        const reference = try b.floats(rows * n);
+        const q = try allocator.alloc(u8, rows * d);
+        defer allocator.free(q);
+        const scales = try allocator.alloc(f32, rows * d / 32);
+        defer allocator.free(scales);
+        var prng = std.Random.DefaultPrng.init(0x2545f4914f6cdd1d);
+        const rng = prng.random();
+        rng.bytes(q);
+        for (scales) |*s| s.* = 0.0001 + rng.float(f32) * 0.01;
+        try self.write(input.q.ptr(), q);
+        try self.write(input.d.ptr(), std.mem.sliceAsBytes(scales));
+        const layer_w = self.w.layers[layer];
+        var segs: [5]Projection = undefined;
+        const x = input.at(0);
+        const projections = self.qkvSegs(layer_w, x, x, x, actual.ptr(), actual.sliceOffset(rows * qs * F32), actual.sliceOffset(rows * (qs + kvw) * F32), &segs);
+        for (0..rows) |r| {
+            const row = input.at(r * d);
+            var mv_segs: [5]Projection = undefined;
+            try self.mv(self.qkvSegs(layer_w, row, row, row, reference.sliceOffset(r * qs * F32), reference.sliceOffset((rows * qs + r * kvw) * F32), reference.sliceOffset((rows * (qs + kvw) + r * kvw) * F32), &mv_segs), d);
+        }
+        var start = try gpu.createTimingEvent();
+        defer start.deinit();
+        var end = try gpu.createTimingEvent();
+        defer end.deinit();
+        try start.record(gpu.stream);
+        for (0..reps) |_| try prefill.gemm(self, projections, d, rows);
+        try end.record(gpu.stream);
+        try end.sync();
+        const a = try gpu.readF32(actual.ptr(), rows * n);
+        defer allocator.free(a);
+        const r = try gpu.readF32(reference.ptr(), rows * n);
+        defer allocator.free(r);
+        var max_error: f32 = 0;
+        var max_abs: f32 = 0;
+        for (a, r) |val, expected| {
+            max_error = @max(max_error, @abs(val - expected));
+            max_abs = @max(max_abs, @abs(expected));
+        }
+        return .{ .max_error = max_error, .max_abs = max_abs, .ms = @as(f64, try start.elapsedMs(end)) / @as(f64, @floatFromInt(reps)) };
+    }
+
+    pub fn loadVision(self: *Engine, path: []const u8) !void {
+        try self.gpu.sync();
+        var model = try vision_mod.Vision.load(self.gpu.allocator, self.gpu.io, self.gpu, path);
+        errdefer model.deinit();
+        if (model.config.n_out != self.cfg.n_embd) return error.VisionEmbeddingWidthMismatch;
+        if (self.vision_model) |*old| old.deinit();
+        self.vision_model = model;
+        for (self.streams) |*stream| {
+            stream.tokens.clearRetainingCapacity();
+            stream.snap_tokens.clearRetainingCapacity();
+        }
+    }
+
+    pub fn vision(self: *const Engine) ?*const vision_mod.Vision {
+        return if (self.vision_model) |*model| model else null;
+    }
+
+    pub fn encodeImage(self: *const Engine, image: *const vision_mod.Image) !vision_mod.ImageEmbed {
+        return (self.vision() orelse return error.VisionNotLoaded).encodeImage(image);
+    }
+
+    pub fn encodePixels(self: *const Engine, w: usize, h: usize, wp: usize, hp: usize, pixels: []const f32, pad: [3]f32) !vision_mod.ImageEmbed {
+        var embed_rows = try (self.vision() orelse return error.VisionNotLoaded).encodePixels(w, h, wp, hp, pixels, pad);
+        embed_rows.hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(embed_rows.data));
+        return embed_rows;
     }
 
     pub fn kvBits(self: *const Engine, swa: bool) struct { i32, i32 } {
@@ -486,11 +854,32 @@ pub const Engine = struct {
     }
 
     pub fn reset(self: *Engine) !void {
-        self.tokens.clearRetainingCapacity();
-        self.snap_tokens.clearRetainingCapacity();
+        self.invalidateStream();
+        if (self.ds) |*ds| try ds.model.reset();
         for (self.slots) |slot| {
             try self.gpu.memsetZero(slot.conv.ptr(), slot.conv.bytes);
         }
+    }
+
+    pub fn invalidateStream(self: *Engine) void {
+        const state = &self.streams[self.stream];
+        state.tokens.clearRetainingCapacity();
+        state.snap_tokens.clearRetainingCapacity();
+        self.par.seqs[self.stream] = null;
+        self.draft_ready = false;
+    }
+
+    pub fn maskWords(self: *const Engine) usize {
+        return ceil(self.cfg.n_vocab_unpadded, 32);
+    }
+
+    pub fn validateMask(self: *const Engine, mask: []const u32) !void {
+        if (mask.len != self.maskWords()) return error.InvalidMaskLength;
+        for (mask, 0..) |word, idx| {
+            const bits = self.cfg.n_vocab_unpadded - idx * 32;
+            if ((word & (@as(u32, std.math.maxInt(u32)) >> @as(u5, @intCast(32 - @min(bits, 32))))) != 0) return;
+        }
+        return error.EmptyTokenMask;
     }
 
     pub fn debugBuf(self: *const Engine, name: []const u8) ![]f32 {
@@ -638,6 +1027,11 @@ pub const Engine = struct {
     }
 
     fn enqueueStep(self: *const Engine, capture: ?Capture, splits: u32, prof: anytype) !void {
+        if (self.w.lora_adapter) |*adapter| return self.enqueueStepImpl(capture, splits, prof, adapter);
+        return self.enqueueStepImpl(capture, splits, prof, null);
+    }
+
+    fn enqueueStepImpl(self: *const Engine, capture: ?Capture, splits: u32, prof: anytype, adapter: anytype) !void {
         const cfg = &self.cfg;
         const a = &self.act;
         const d = cfg.n_embd;
@@ -659,6 +1053,7 @@ pub const Engine = struct {
         try self.embed(a.step.ptr(), x, 1, false);
         try profile.mark(prof, .embed);
 
+        const cpu = if (self.cpu) |*c| c else null;
         var history: BlockStates = .{};
         for (self.schedule) |pass| {
             const lw = self.w.layers[pass.phys];
@@ -706,6 +1101,11 @@ pub const Engine = struct {
             const iv: usize = if (shared) 0 else 2;
             var segs: [5]Projection = undefined;
             try self.mv(self.qkvSegs(lw, a.nq.at(0), a.nq.at(ik * d), a.nq.at(iv * d), q, a.kraw.ptr(), a.vraw.ptr(), &segs), d);
+            if (@TypeOf(adapter) != @TypeOf(null)) try adapter.enqueueLora(self, pass.phys, &.{
+                .{ .target = .q, .x = a.nq.at(0), .y = q, .ldy = 2 * qd + nr },
+                .{ .target = .k, .x = a.nq.at(ik * d), .y = a.kraw.ptr(), .ldy = kvw },
+                .{ .target = .v, .x = a.nq.at(iv * d), .y = a.vraw.ptr(), .ldy = kvw },
+            }, d, 1);
             const sink_rows = cfg.n_head + if (lw.is_swa) @as(usize, 0) else 2 * nkc;
             try self.gpu.launch(.ink_mv_bf16, u(sink_rows), 288, &.{.{ .MvB = self.sinkSegs(lw, .{ n[0], n[ik], n[iv] }, sink) }});
 
@@ -727,6 +1127,7 @@ pub const Engine = struct {
             });
             try profile.mark(prof, if (lw.is_swa) .attn_sliding else .attn_full);
             try self.mv(&.{.{ .w = lw.wo, .x = .{ oq, od }, .y = a.proj.ptr(), .n = d, .ldy = d }}, qd);
+            if (@TypeOf(adapter) != @TypeOf(null)) try adapter.enqueueLora(self, pass.phys, &.{.{ .target = .o, .x = .{ oq, od }, .y = a.proj.ptr(), .ldy = d }}, qd, 1);
             try profile.mark(prof, .o_proj);
             if (boundary) try history.blocks.append(inp_copy);
             try self.convRes(a.proj.ptr(), lw.attn_post_conv, conv_attn, x, if (capture != null) a.attn_out.ptr() else 0, !boundary);
@@ -748,7 +1149,14 @@ pub const Engine = struct {
                 p(a.counter.ptr()), i(d),         i(cfg.n_expert),  i(k),            f(cfg.expert_weights_scale),
             });
             try profile.mark(prof, .router);
-            if (lw.gate_up.fmt == .q3_3090) {
+            if (cpu != null and cpu.?.moe.layers[pass.phys] != null) {
+                const c = cpu.?;
+                const io = c.exchange.devPtr();
+                try self.gpu.launch(.ink_moe_export, 1, 256, &.{ p(fq[0]), p(fq[1]), p(a.sel.ptr()), p(a.wts.ptr()), p(io), i(d) });
+                try self.gpu.launchHostFunc(cpu_moe.hostCb, &c.callbacks[pass.phys]);
+                try profile.markKernel(prof, .moe_compute, .ink_moe_export);
+                try self.convRes(io + @offsetOf(cpu_moe.MoeIo, "y"), lw.ffn_post_conv, conv_ffn, x, if (capture != null) a.ffn_out.ptr() else 0, true);
+            } else if (lw.gate_up.fmt == .q3_3090) {
                 const hq = a.hq.at(0);
                 if (self.moe_3090_blocks != 0) {
                     try self.gpu.launch(.ink_moe8_q3_3090, self.moe_3090_blocks, 256, &.{
@@ -802,7 +1210,7 @@ pub const Engine = struct {
         try self.mix(history.blocks.slice(), self.w.output_res_query, 1, a.f.ptr(), a.fnorm.ptr(), .{ self.w.output_norm, 0, 0, 0 }, fq, 1);
         try self.mv(&.{.{ .w = self.w.output, .x = fq, .y = a.logits.ptr(), .n = cfg.n_vocab, .ldy = cfg.n_vocab }}, d);
         const nv = cfg.n_vocab_unpadded;
-        try self.gpu.launch(.ink_softcap, ceil(nv, 256), 256, &.{ p(a.logits.ptr()), i(nv), f(cfg.final_softcap) });
+        if (cfg.final_softcap > 0) try self.gpu.launch(.ink_softcap, ceil(nv, 256), 256, &.{ p(a.logits.ptr()), i(nv), f(cfg.final_softcap) });
         try profile.mark(prof, .lm_head);
     }
 
@@ -839,7 +1247,7 @@ pub const Engine = struct {
     }
 
     fn launchGraph(self: *Engine, tail: Tail) !void {
-        const cache = &self.graphs[@backingInt(tail)];
+        const cache = &self.streams[self.stream].graphs[@backingInt(tail)];
         if (cache.* == null) cache.* = try self.captureGraph(tail, null);
         try cache.*.?.launch(self.gpu.stream);
     }
@@ -847,6 +1255,7 @@ pub const Engine = struct {
     pub fn profileDecode(self: *Engine, token: u32, depth: usize, steps: usize, prof: *profile.Timeline) !f64 {
         const stream = self.gpu.stream;
         try self.write(self.act.sparams.ptr(), std.mem.asBytes(&Sampling.greedy()));
+        try self.write(self.act.mask_on.ptr(), std.mem.asBytes(&@as(u32, 0)));
         const cursor = [4]u32{ token, u(depth), 0, 0 };
         const tail = Tail.sampling(depth + steps);
         try self.snapshot(true);
@@ -877,55 +1286,191 @@ pub const Engine = struct {
         return @as(f64, ms) / @as(f64, @floatFromInt(steps));
     }
 
+    pub fn benchVerify(self: *Engine, pos: usize, rows: []const usize, times: []f64, reps: usize) !f64 {
+        if (self.cpu != null) return error.VerifyBenchmarkNeedsGpuMoe;
+        if (rows.len != times.len or reps == 0) return error.InvalidVerifySize;
+        const lg = try prefill.logitRows(self);
+        const capacity = self.pre.logits.?.bytes / (@sizeOf(f32) * self.cfg.n_vocab);
+        for (rows) |n| {
+            if (n == 0 or n > capacity or pos >= self.n_ctx or n > self.n_ctx - pos) return error.InvalidVerifySize;
+        }
+        const gpu = self.gpu;
+        for (0..3) |_| try self.run(1000, pos, null);
+        try gpu.sync();
+        const start: std.Io.Timestamp = .now(gpu.io, .awake);
+        for (0..reps) |_| try self.run(1000, pos, null);
+        try gpu.sync();
+        const dec = verifyMs(gpu.io, start, reps);
+        const tokens = try gpu.allocator.alloc(u32, capacity);
+        defer gpu.allocator.free(tokens);
+        for (rows, times) |n, *ms| {
+            for (tokens[0..n], 0..) |*id, j| id.* = 1000 + u(j);
+            try self.write(self.pre.tokens.ptr(), std.mem.sliceAsBytes(tokens[0..n]));
+            try self.write(self.pre.step.ptr(), std.mem.asBytes(&[4]u32{ 0, u(pos), 0, 0 }));
+            try gpu.sync();
+            try cuda.Graph.beginCapture(gpu.stream);
+            const capture = capture: {
+                prefill.enqueueChunk(self, n, null, .{ .pos = pos }) catch |err| break :capture err;
+                break :capture prefill.enqueueHead(self, lg, 0, n);
+            };
+            var graph = cuda.Graph.endCaptureInstantiate(gpu.stream) catch |err| {
+                try capture;
+                return err;
+            };
+            defer graph.deinit();
+            try capture;
+            for (0..3) |_| try graph.launch(gpu.stream);
+            try gpu.sync();
+            const begin: std.Io.Timestamp = .now(gpu.io, .awake);
+            for (0..reps) |_| try graph.launch(gpu.stream);
+            try gpu.sync();
+            ms.* = verifyMs(gpu.io, begin, reps);
+        }
+        return dec;
+    }
+
+    fn verifyMs(io: std.Io, start: std.Io.Timestamp, reps: usize) f64 {
+        return @as(f64, @floatFromInt(start.durationTo(.now(io, .awake)).nanoseconds)) / std.time.ns_per_ms / @as(f64, @floatFromInt(reps));
+    }
+
     pub fn snapshot(self: *const Engine, save: bool) !void {
         const bytes = self.slots[0].conv.bytes;
         for (self.slots, 0..) |slot, j| {
-            const snap = self.act.snap.sliceOffset(j * bytes);
+            const snap = self.act.snap.sliceOffset((self.stream * self.slots.len + j) * bytes);
             const conv = slot.conv.ptr();
             try self.gpu.copyD2D(if (save) snap else conv, if (save) conv else snap, bytes);
         }
     }
 
-    fn snapMargin(self: *const Engine) usize {
+    pub fn snapMargin(self: *const Engine) usize {
         var margin: usize = std.math.maxInt(usize);
         for (self.slots) |slot| {
-            if (slot.kv_cap < self.n_ctx and slot.kv_cap > self.cfg.n_swa) margin = @min(margin, slot.kv_cap - self.cfg.n_swa);
+            if (slot.kv_cap < self.n_ctx and slot.kv_cap > self.cfg.n_swa) margin = @min(margin, slot.kv_cap - self.cfg.n_swa -| @as(usize, if (self.ds != null) dspark.MAX_DRAFT else 0));
         }
         return margin;
     }
 
-    pub fn preparePrompt(self: *Engine, prompt: []const u32) !usize {
-        try self.checkInput(prompt, 0);
-        return self.preparePromptChecked(prompt);
+    pub fn validatePrompt(self: *const Engine, tokens: []const u32, images: []const ImagePlacement) !void {
+        if (images.len == 0) return self.checkInput(tokens, 0);
+        if (tokens.len == 0) return error.EmptyPrompt;
+        if (tokens.len > self.n_ctx) return error.ContextExceeded;
+        var end: usize = 0;
+        for (images) |item| {
+            const image = item.embed;
+            if (item.pos < end or item.pos >= tokens.len or image.n == 0 or image.n > vision_mod.max_image_tokens or image.n >= tokens.len - item.pos or
+                image.data.len != image.n * self.cfg.n_embd) return error.InvalidImagePlacement;
+            try self.checkText(tokens[end..item.pos]);
+            end = item.pos + image.n;
+            for (tokens[item.pos..end]) |id| if (id < EMBED_TOKEN_BASE) return error.InvalidImagePlaceholder;
+        }
+        try self.checkText(tokens[end..]);
     }
 
-    fn preparePromptChecked(self: *Engine, prompt: []const u32) !usize {
+    fn checkText(self: *const Engine, tokens: []const u32) !void {
+        for (tokens) |id| if (id >= self.cfg.n_vocab) return error.InvalidToken;
+    }
+
+    fn imageKey(image: vision_mod.ImageEmbed, row: usize) u64 {
+        return (1 << 63) | (std.hash.Wyhash.hash(image.hash, std.mem.asBytes(&[2]usize{ row, image.n })) >> 1);
+    }
+
+    fn prefixMatches(cached: []const u64, tokens: []const u32, images: []const ImagePlacement) bool {
+        if (cached.len == 0 or cached.len > tokens.len) return false;
+        var end: usize = 0;
+        for (images) |item| {
+            for (cached[end..@min(cached.len, item.pos)], tokens[end..@min(cached.len, item.pos)]) |a, b| if (a != b) return false;
+            if (item.pos >= cached.len) return true;
+            end = @min(cached.len, item.pos + item.embed.n);
+            for (item.pos..end) |j| if (cached[j] != imageKey(item.embed, j - item.pos)) return false;
+            if (end == cached.len) return true;
+        }
+        for (cached[end..], tokens[end..cached.len]) |a, b| if (a != b) return false;
+        return true;
+    }
+
+    pub fn reusablePrompt(self: *const Engine, slot_idx: usize, head: []const u32, images: []const ImagePlacement) usize {
+        const state = &self.streams[slot_idx];
+        if (prefixMatches(state.tokens.items, head, images)) return state.tokens.items.len;
+        if (state.tokens.items.len -| state.snap_tokens.items.len <= self.snapMargin() and
+            prefixMatches(state.snap_tokens.items, head, images)) return state.snap_tokens.items.len;
+        return 0;
+    }
+
+    pub fn preparePrompt(self: *Engine, prompt: []const u32) !usize {
+        try self.checkInput(prompt, 0);
+        return self.preparePromptMm(prompt, &.{}, false);
+    }
+
+    pub fn preparePromptMm(self: *Engine, prompt: []const u32, images: []const ImagePlacement, draft: bool) !usize {
         const head = prompt[0 .. prompt.len - 1];
-        const start: usize = reuse: {
-            if (self.tokens.items.len > 0 and std.mem.startsWith(u32, head, self.tokens.items)) break :reuse self.tokens.items.len;
-            const saved = self.snap_tokens.items;
-            if (saved.len > 0 and std.mem.startsWith(u32, head, saved) and self.tokens.items.len - saved.len <= self.snapMargin()) {
-                try self.snapshot(false);
-                break :reuse saved.len;
-            }
+        const state = &self.streams[self.stream];
+        self.par.seqs[self.stream] = null;
+        errdefer {
+            self.gpu.sync() catch {};
+            self.invalidateStream();
+        }
+        var start = if (!draft or self.draft_ready) self.reusablePrompt(self.stream, head, images) else 0;
+        if (start != 0 and start != state.tokens.items.len) {
+            const margin = if (self.ds) |*ds| ds.model.dspSnapMargin() else if (self.draft) |*df| df.snapMargin(self.n_ctx) else 0;
+            if (draft and state.tokens.items.len - start > margin) start = 0;
+        }
+        if (start == 0) {
             try self.reset();
-            break :reuse 0;
-        };
-        const allocator = self.gpu.allocator;
-        try self.tokens.ensureTotalCapacity(allocator, head.len);
-        try self.snap_tokens.ensureTotalCapacity(allocator, head.len);
-        try prefill.run(self, head[start..], start, null, null);
+        } else if (start != state.tokens.items.len) {
+            try self.snapshot(false);
+            if (draft) if (self.ds) |*ds| try ds.model.dspSnapshot(false);
+        }
+
+        try state.tokens.ensureTotalCapacity(self.gpu.allocator, head.len);
+        try state.snap_tokens.ensureTotalCapacity(self.gpu.allocator, head.len);
+        try prefill.runPrompt(self, head[start..], start, images, draft, null, null);
         try self.snapshot(true);
-        self.tokens.clearRetainingCapacity();
-        self.tokens.appendSliceAssumeCapacity(head);
-        self.snap_tokens.clearRetainingCapacity();
-        self.snap_tokens.appendSliceAssumeCapacity(head);
+        if (draft) if (self.ds) |*ds| try ds.model.dspSnapshot(true);
+        self.draft_ready = draft;
+        state.tokens.clearRetainingCapacity();
+        for (head) |id| state.tokens.appendAssumeCapacity(id);
+        for (images) |item| for (0..item.embed.n) |j| {
+            state.tokens.items[item.pos + j] = imageKey(item.embed, j);
+        };
+        state.snap_tokens.clearRetainingCapacity();
+        state.snap_tokens.appendSliceAssumeCapacity(state.tokens.items);
         return start;
+    }
+
+    fn checkDraft(self: *const Engine) !void {
+        if (self.env.contains("INKLING_NO_PREFILL")) return error.DraftNeedsPrefill;
+        if (self.nStreams() != 1) return error.DraftDoesNotSupportParallel;
+        if (self.cpu != null) return error.DraftDoesNotSupportCpuOffload;
+    }
+
+    pub fn hasDraft(self: *const Engine) bool {
+        return self.draft != null or self.ds != null;
+    }
+
+    pub fn attachDraft(self: *Engine, path: []const u8) !void {
+        try self.checkDraft();
+        try self.gpu.sync();
+        const ext = std.fs.path.extension(path);
+        if (std.ascii.eqlIgnoreCase(ext, ".gguf")) {
+            const draft = try DSparkRuntime.init(self, path);
+            if (self.ds) |*old| old.deinit();
+            if (self.draft) |*old| old.deinit();
+            self.draft = null;
+            self.ds = draft;
+        } else {
+            const draft = try dflash2.Draft.load(self, path, .{});
+            if (self.draft) |*old| old.deinit();
+            if (self.ds) |*old| old.deinit();
+            self.ds = null;
+            self.draft = draft;
+        }
+        try self.reset();
     }
 
     pub fn setDraft(self: *Engine, dir: []const u8, options: dflash2.Options) !void {
         try options.validate();
-        if (self.env.contains("INKLING_NO_PREFILL")) return error.DraftNeedsPrefill;
+        try self.checkDraft();
+        try self.gpu.sync();
         if (self.draft) |*draft| {
             if (std.meta.eql(draft.options, options)) return;
             if (draft.graph) |*graph| graph.deinit();
@@ -934,16 +1479,25 @@ pub const Engine = struct {
             draft.timeline = null;
             draft.options = options;
         } else {
-            self.draft = try dflash2.Draft.load(self, dir, options);
+            const draft = try dflash2.Draft.load(self, dir, options);
+            if (self.ds) |*old| old.deinit();
+            self.ds = null;
+            self.draft = draft;
             try self.reset();
         }
+    }
+
+    pub fn setDraftWidth(self: *Engine, width: usize) !void {
+        if (width == 0 or width > dspark.MAX_DRAFT) return error.InvalidDraftWidth;
+        const ds = if (self.ds) |*ds| ds else return error.NoDSparkDraft;
+        ds.width = width;
     }
 
     fn enqueueDraft(self: *const Engine, draft: *const dflash2.Draft, prof: anytype) !void {
         try profile.mark(prof, .start);
         try self.gpu.copyD2D(self.pre.step.ptr(), draft.state, 4 * F32);
         try draft.forward(self, prof);
-        try prefill.enqueueChunk(self, draft.options.rows(), prof, true);
+        try prefill.enqueueChunk(self, draft.options.rows(), prof, .{ .tree = draft });
         try draft.finish(self, self.act.sparams.ptr(), self.act.pen_ring.ptr(), prof);
     }
 
@@ -996,18 +1550,153 @@ pub const Engine = struct {
             timeline.ms = .initFill(0);
             try timeline.collect();
         }
-        self.tokens.clearRetainingCapacity();
-        self.tokens.appendSliceAssumeCapacity(prompt);
-        for (0..produced - 1) |j| self.tokens.appendAssumeCapacity(@intCast(self.hist.readVolatileI32(j)));
+        const cache = &self.streams[self.stream].tokens;
+        cache.appendAssumeCapacity(prompt[prompt.len - 1]);
+        for (0..produced - 1) |j| cache.appendAssumeCapacity(@intCast(self.hist.readVolatileI32(j)));
         return read;
+    }
+
+    fn verifyDSpark(self: *const Engine, ds: *const DSparkRuntime, width: usize, logits: u64) !void {
+        const g = self.gpu;
+        const rows = width + 1;
+        const nv = self.cfg.n_vocab;
+        if (width != 0) {
+            try ds.model.dspDraft(self, width);
+            try g.cuda.call(.cuMemcpyDtoHAsync_v2, .{ ds.picks.host, ds.model.tokens.sliceOffset(F32), width * F32, g.stream.handle });
+        }
+        try prefill.enqueueChunk(self, rows, null, .{
+            .feat = ds.model.feat.ptr(),
+            .taps = ds.model.taps[0..3].*,
+            .hist = ds.history.ptr(),
+        });
+        try prefill.enqueueHead(self, logits, 0, rows);
+        if (self.cfg.final_softcap > 0) try g.launch(.ink_softcap, ceil(rows * nv, 256), 256, &.{ p(logits), i(rows * nv), f(self.cfg.final_softcap) });
+        try g.copyD2D(ds.ring.ptr(), self.act.pen_ring.ptr(), ds.ring.bytes);
+        try g.launch(.ink_spec_steps, 1, 32, &.{ p(self.pre.step.ptr()), p(ds.steps.ptr()), i(rows) });
+        for (0..rows) |r| {
+            try g.launch(.ink_sample, 1, 1024, &.{
+                p(logits + r * nv * F32),             i(self.cfg.n_vocab_unpadded), p(self.act.sparams.ptr()),
+                p(ds.steps.sliceOffset(4 * r * F32)), p(self.hist.devPtr()),        p(ds.ring.ptr()),
+            });
+        }
+    }
+
+    fn commitDSpark(self: *const Engine, ds: *const DSparkRuntime, count: usize) !void {
+        const d = self.cfg.n_embd;
+        const kvw = self.cfg.n_head_kv * self.cfg.head_dim;
+        const channels = [4]usize{ kvw, kvw, d, d };
+        const conv_offsets = [4]usize{ 0, 3 * kvw, 6 * kvw, 6 * kvw + 3 * d };
+        var slot_base: usize = 0;
+        while (slot_base < self.slots.len) : (slot_base += 16) {
+            var args: abi.ConvCommit = .{};
+            const end = @min(slot_base + 16, self.slots.len);
+            for (self.slots[slot_base..end], slot_base..) |slot, j| {
+                for (channels, conv_offsets, 0..) |ch, offset, site| {
+                    const entry = 4 * (j - slot_base) + site;
+                    args.state[entry] = slot.conv.sliceOffset(offset * F32);
+                    args.x[entry] = ds.history.sliceOffset(prefill.historyOffset(j, site, d, kvw));
+                    args.ch[entry] = i(ch).I32;
+                }
+            }
+            try self.gpu.launch2D(.ink_conv_commit, .{ ceil(@max(d, kvw), 256), u((end - slot_base) * 4) }, 256, &.{ .{ .Conv = args }, i(count) });
+        }
+        try ds.model.dspInject(self, count, prefill.PREFILL_CHUNK);
+    }
+
+    fn generateDSpark(self: *Engine, prompt: []const u32, out: []u32, sampling: *const Sampling, callback: ?TokenCallback) !usize {
+        const ds = &self.ds.?;
+        const gpu = self.gpu;
+        const logits = try prefill.logitRows(self);
+        const cache = &self.streams[self.stream].tokens;
+        const started: std.Io.Timestamp = .now(gpu.io, .awake);
+        var passes: usize = 0;
+        var accepted: usize = 0;
+        var read: usize = 0;
+        var last = prompt[prompt.len - 1];
+        while (read < out.len) {
+            const pos = cache.items.len;
+            const width = @min(ds.width, out.len - read - 1);
+            try self.write(self.pre.step.ptr(), std.mem.asBytes(&[4]u32{ 0, u(pos), 0, 0 }));
+            try self.write(if (width == 0) self.pre.tokens.ptr() else ds.model.tokens.ptr(), std.mem.asBytes(&last));
+            if (ds.graphs[width] == null) {
+                try gpu.sync();
+                try cuda.Graph.beginCapture(gpu.stream);
+                const result = self.verifyDSpark(ds, width, logits);
+                var captured = cuda.Graph.endCaptureInstantiate(gpu.stream) catch |err| {
+                    try result;
+                    return err;
+                };
+                errdefer captured.deinit();
+                try result;
+                ds.graphs[width] = captured;
+            }
+            try ds.graphs[width].?.launch(gpu.stream);
+            try gpu.sync();
+            var agreed: usize = 0;
+            while (agreed < width and ds.picks.readVolatileI32(agreed) == self.hist.readVolatileI32(agreed)) : (agreed += 1) {}
+            const count = agreed + 1;
+            for (out[read..][0..count], 0..) |*token, r| {
+                token.* = @intCast(self.hist.readVolatileI32(r));
+                if (token.* >= self.cfg.n_vocab_unpadded) return error.InvalidSampledToken;
+            }
+            try self.commitDSpark(ds, count);
+            if (sampling.last_n > 0) {
+                const ring_pos = (pos + 1) % PEN_RING;
+                const first = @min(count, PEN_RING - ring_pos);
+                const bytes = std.mem.sliceAsBytes(out[read..][0..count]);
+                try self.write(self.act.pen_ring.sliceOffset(ring_pos * F32), bytes[0 .. first * F32]);
+                if (first < count) try self.write(self.act.pen_ring.ptr(), bytes[first * F32 ..]);
+            }
+            cache.appendAssumeCapacity(last);
+            for (out[read..][0..agreed]) |token| cache.appendAssumeCapacity(token);
+            last = out[read + agreed];
+            passes += 1;
+            accepted += agreed;
+            const end = read + count;
+            while (read < end) {
+                const token = out[read];
+                read += 1;
+                if (callback) |cb| if (!try cb.call(cb.context, token)) break;
+            } else continue;
+            break;
+        }
+        try gpu.sync();
+        self.draft_stats = .{
+            .passes = passes,
+            .accepted = accepted,
+            .top = @splat(0),
+            .seconds = @as(f64, @floatFromInt(started.durationTo(.now(gpu.io, .awake)).nanoseconds)) / std.time.ns_per_s,
+        };
+        return read;
+    }
+
+    pub fn seedRing(self: *const Engine, dst: u64, tokens: []const u32, sampling: *const Sampling) !void {
+        if (sampling.last_n <= 0) return;
+        var ring: [PEN_RING]i32 = @splat(-1);
+        for (tokens.len -| PEN_RING..tokens.len) |j| {
+            if (tokens[j] < self.cfg.n_vocab_unpadded) ring[j % PEN_RING] = @intCast(tokens[j]);
+        }
+        try self.write(dst, std.mem.asBytes(&ring));
     }
 
     pub fn generate(self: *Engine, prompt: []const u32, max_new: usize, sampling: *const Sampling, callback: ?TokenCallback) ![]u32 {
         return (try self.generateEx(prompt, max_new, sampling, callback))[0];
     }
 
-    pub fn generateEx(self: *Engine, prompt: []const u32, max_new: usize, sampling: *const Sampling, callback: ?TokenCallback) !struct { []u32, usize } {
-        try self.checkInput(prompt, 0);
+    pub fn generateEx(self: *Engine, prompt: []const u32, max_new: usize, sampling: *const Sampling, callback: ?TokenCallback) !Generation {
+        return self.generateImpl(prompt, &.{}, sampling, max_new, .{}, callback);
+    }
+
+    pub fn generateMmSteered(self: *Engine, tokens: []const u32, images: []const ImagePlacement, sampling: *const Sampling, max_new: usize, steer: Steer, cb_ctx: ?*anyopaque, cb: ?TokenFn) !Generation {
+        if (cb) |func| {
+            var callback: SteeredCallback = .{ .ctx = cb_ctx, .cb = func };
+            return self.generateImpl(tokens, images, sampling, max_new, steer, .{ .context = &callback, .call = SteeredCallback.call });
+        }
+        return self.generateImpl(tokens, images, sampling, max_new, steer, null);
+    }
+
+    fn generateImpl(self: *Engine, prompt: []const u32, images: []const ImagePlacement, sampling: *const Sampling, max_new: usize, steer: Steer, callback: ?TokenCallback) !Generation {
+        try self.validatePrompt(prompt, images);
         if (max_new == 0 or max_new > self.n_ctx - prompt.len) return error.InvalidGenerationLength;
         if (!self.use_graph) return error.GenerationNeedsCudaGraph;
         const allocator = self.gpu.allocator;
@@ -1015,81 +1704,105 @@ pub const Engine = struct {
         errdefer allocator.free(out);
         errdefer {
             self.gpu.sync() catch {};
-            self.tokens.clearRetainingCapacity();
-            self.snap_tokens.clearRetainingCapacity();
+            self.invalidateStream();
         }
 
+        self.draft_stats = null;
         const a = &self.act;
+        const use_draft = self.hasDraft() and images.len == 0 and steer.mask == null and steer.exact == null and prompt.len >= 2;
+        try self.write(a.mask_on.ptr(), std.mem.asBytes(&@as(u32, 0)));
         try self.write(a.sparams.ptr(), std.mem.asBytes(sampling));
-        if (sampling.last_n > 0) {
-            var ring: [PEN_RING]i32 = @splat(-1);
-            for (prompt.len -| PEN_RING..prompt.len) |j| ring[j % PEN_RING] = @intCast(prompt[j]);
-            try self.write(a.pen_ring.ptr(), std.mem.asBytes(&ring));
-        }
+        try self.seedRing(a.pen_ring.ptr(), prompt, sampling);
         const n = prompt.len;
-        const reused = if (self.env.contains("INKLING_NO_PREFILL")) reuse: {
+        const no_prefill = self.env.contains("INKLING_NO_PREFILL");
+        const reused = if (no_prefill) cached: {
+            if (images.len != 0) return error.ImagesNeedPrefill;
             try self.reset();
             try self.write(a.prompt.ptr(), std.mem.sliceAsBytes(prompt));
             try self.write(a.step.ptr(), std.mem.asBytes(&[4]u32{ prompt[0], 0, 0, 0 }));
             for (1..n) |_| try self.launchGraph(.prefill);
-            break :reuse 0;
-        } else try self.preparePromptChecked(prompt);
+            break :cached 0;
+        } else try self.preparePromptMm(prompt, images, use_draft);
 
-        try self.tokens.ensureTotalCapacity(allocator, n + max_new - 1);
-        if (self.draft != null) {
-            const read = try self.generateDraft(prompt, out, callback);
-            return .{ if (read == max_new) out else try allocator.realloc(out, read), reused };
-        }
+        const cache = &self.streams[self.stream].tokens;
+        try cache.ensureTotalCapacity(allocator, n + max_new - 1);
+        const read = if (use_draft)
+            if (self.ds != null) try self.generateDSpark(prompt, out, sampling, callback) else try self.generateDraft(prompt, out, callback)
+        else single: {
+            if (no_prefill) for (prompt[0 .. n - 1]) |id| {
+                cache.appendAssumeCapacity(id);
+            };
+            break :single try self.generateSingle(prompt, out, steer, callback);
+        };
+        try self.checkCpu();
+        return .{ if (read == max_new) out else try allocator.realloc(out, read), reused };
+    }
+
+    fn generateSingle(self: *Engine, prompt: []const u32, out: []u32, steer: Steer, callback: ?TokenCallback) !usize {
+        const a = &self.act;
+        const n = prompt.len;
         try self.write(a.step.ptr(), std.mem.asBytes(&[4]u32{ prompt[n - 1], u(n - 1), 0, 0 }));
+        const bits = if (steer.mask != null) try self.gpu.allocator.alloc(u32, self.maskWords()) else null;
+        defer if (bits) |mask| self.gpu.allocator.free(mask);
         var events: [LOOKAHEAD]cuda.Event = undefined;
         var count: usize = 0;
         defer for (events[0..count]) |*event| event.deinit();
-        for (events[0..@min(LOOKAHEAD, max_new)]) |*event| {
+        for (events[0..@min(if (bits != null) 1 else LOOKAHEAD, out.len)]) |*event| {
             event.* = try self.gpu.createEvent();
             count += 1;
         }
-        const tail = Tail.sampling(n + max_new - 1);
+        const tail = Tail.sampling(n + out.len - 1);
         var launched: usize = 0;
         var read: usize = 0;
-        while (read < max_new) {
-            while (launched < max_new and launched - read < LOOKAHEAD) : (launched += 1) {
+        while (read < out.len) {
+            const ahead: usize = if (bits != null or (if (steer.exact) |exact| exact(steer.ctx) else false)) 1 else LOOKAHEAD;
+            while (launched < out.len and launched - read < ahead) : (launched += 1) {
+                if (steer.mask) |mask| {
+                    @memset(bits.?, 0);
+                    const on = try mask(steer.ctx, bits.?);
+                    if (on) {
+                        try self.validateMask(bits.?);
+                        try self.write(a.mask.ptr(), std.mem.sliceAsBytes(bits.?));
+                    }
+                    try self.write(a.mask_on.ptr(), std.mem.asBytes(&@as(u32, @intFromBool(on))));
+                }
                 try self.launchGraph(tail);
-                try events[launched % LOOKAHEAD].record(self.gpu.stream);
+                try events[launched % count].record(self.gpu.stream);
             }
-            try events[read % LOOKAHEAD].sync();
+            try events[read % count].sync();
+            try self.checkCpu();
             const token: u32 = @intCast(self.hist.readVolatileI32(read));
+            if (token >= self.cfg.n_vocab_unpadded) return error.InvalidSampledToken;
             out[read] = token;
             read += 1;
-            if (callback) |cb| {
-                if (!try cb.call(cb.context, token)) break;
-            }
+            if (callback) |cb| if (!try cb.call(cb.context, token)) break;
         }
         try self.gpu.sync();
-        self.tokens.clearRetainingCapacity();
-        self.tokens.appendSliceAssumeCapacity(prompt);
-        for (0..launched - 1) |j| self.tokens.appendAssumeCapacity(@intCast(self.hist.readVolatileI32(j)));
-        return .{ if (read == max_new) out else try allocator.realloc(out, read), reused };
+        const cache = &self.streams[self.stream].tokens;
+        cache.appendAssumeCapacity(prompt[n - 1]);
+        for (0..launched - 1) |j| cache.appendAssumeCapacity(@intCast(self.hist.readVolatileI32(j)));
+        return read;
     }
 
     pub fn checkInput(self: *const Engine, tokens: []const u32, pos: usize) !void {
         if (tokens.len == 0) return error.EmptyPrompt;
         if (pos >= self.n_ctx or tokens.len > self.n_ctx - pos) return error.ContextExceeded;
-        for (tokens) |id| {
-            if (id >= self.cfg.n_vocab) return error.InvalidToken;
-        }
+        try self.checkText(tokens);
     }
 
     fn run(self: *Engine, token: u32, pos: usize, capture: ?Capture) !void {
         try self.checkInput(&.{token}, pos);
-        self.tokens.clearRetainingCapacity();
-        self.snap_tokens.clearRetainingCapacity();
+        self.invalidateStream();
         try self.write(self.act.step.ptr(), std.mem.asBytes(&[4]u32{ token, u(pos), 0, 0 }));
         if (capture != null or !self.use_graph) try self.enqueueStep(capture, self.attn_splits, null) else try self.launchGraph(.none);
     }
 
     pub fn step(self: *Engine, token: u32, pos: usize, capture: ?Capture) ![]f32 {
         try self.run(token, pos, capture);
-        return self.gpu.readF32(self.act.logits.ptr(), self.cfg.n_vocab_unpadded);
+        const logits = try self.gpu.readF32(self.act.logits.ptr(), self.cfg.n_vocab_unpadded);
+        errdefer self.gpu.allocator.free(logits);
+        try self.checkCpu();
+        return logits;
     }
 
     pub fn stepGreedy(self: *Engine, token: u32, pos: usize) !u32 {
@@ -1097,6 +1810,7 @@ pub const Engine = struct {
         try self.gpu.launch(.ink_argmax, 1, 1024, &.{ p(self.act.logits.ptr()), i(self.cfg.n_vocab_unpadded), p(self.act.sel.ptr()) });
         const result = try self.gpu.readI32(self.act.sel.ptr(), 1);
         defer self.gpu.allocator.free(result);
+        try self.checkCpu();
         return @intCast(result[0]);
     }
 

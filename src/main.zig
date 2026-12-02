@@ -2,6 +2,7 @@ const std = @import("std");
 const core = @import("core");
 const cuda = @import("cuda");
 const ink = @import("engine");
+const server = @import("server");
 const Engine = ink.Engine;
 const KvPair = ink.KvPair;
 const KvType = ink.KvType;
@@ -21,9 +22,21 @@ const Cli = struct {
     out: *Writer,
     err: *Writer,
     top_k: u4 = 8,
+    load_options: ink.LoadOptions = .{ .offload = .auto },
+    draft_path: ?[]const u8 = null,
+    draft: ink.DraftOptions = .{},
+
+    fn loadDraft(self: Cli, eng: *Engine) !void {
+        if (self.draft_path) |path| {
+            if (std.ascii.eqlIgnoreCase(std.fs.path.extension(path), ".gguf")) {
+                try eng.attachDraft(path);
+                try eng.setDraftWidth(self.draft.chain);
+            } else try eng.setDraft(path, self.draft);
+        }
+    }
 
     fn load(self: Cli, model: []const u8, ctx: usize, kv: KvPair) !Engine {
-        return Engine.load(self.a, self.io, model, ctx, kv, self.env, self.top_k);
+        return Engine.load(self.a, self.io, model, ctx, kv, self.env, self.top_k, self.load_options);
     }
 
     fn tokenizer(self: Cli, model: []const u8) !core.Tokenizer {
@@ -43,10 +56,16 @@ const Cli = struct {
         var k = self.env.get("INKLING_KV_K") orelse "";
         var v = self.env.get("INKLING_KV_V") orelse "";
         var list = self.env.get("INKLING_KV_LIST");
+        var offload = self.env.get("INKLING_OFFLOAD");
+        var streams = self.env.get("INKLING_PARALLEL");
+        var draft_n = self.env.get("INKLING_DRAFT_N");
+        var draft_tree = self.env.get("INKLING_DRAFT_TREE");
+        self.draft_path = self.env.get("INKLING_DRAFT");
+        self.load_options.lora_path = self.env.get("INKLING_LORA");
         var it = Args{ .items = raw };
         while (it.next()) |arg| {
             const flag = Flag.parse(arg);
-            if (eql(u8, flag.name, "--top-k")) {
+            if (eql(u8, flag.name, "--top-k") and !(args.items.len != 0 and eql(u8, args.items[0], "serve"))) {
                 const k_value = try std.fmt.parseInt(u32, try flag.take(&it), 10);
                 if (k_value < 4 or k_value > 8) return error.InvalidTopK;
                 self.top_k = @intCast(k_value);
@@ -70,6 +89,22 @@ const Cli = struct {
             } else if (eql(u8, flag.name, "--kv-v")) {
                 v = try flag.take(&it);
                 _ = try KvType.parse(v);
+            } else if (eql(u8, flag.name, "--offload")) {
+                offload = try flag.take(&it);
+            } else if (eql(u8, flag.name, "--parallel")) {
+                streams = try flag.take(&it);
+            } else if (eql(u8, flag.name, "--lora")) {
+                const path = try flag.take(&it);
+                if ((try Dir.cwd().statFile(self.io, path, .{})).kind != .file) return error.InvalidLoraPath;
+                self.load_options.lora_path = path;
+            } else if (eql(u8, flag.name, "--draft")) {
+                const path = try flag.take(&it);
+                try Dir.cwd().access(self.io, path, .{});
+                self.draft_path = path;
+            } else if (eql(u8, flag.name, "--draft-n")) {
+                draft_n = try flag.take(&it);
+            } else if (eql(u8, flag.name, "--draft-tree")) {
+                draft_tree = try flag.take(&it);
             } else try args.append(self.permanent, arg);
         }
         const argv = args.items;
@@ -84,7 +119,21 @@ const Cli = struct {
             const info = try gpu.vram();
             return self.out.print("{s}: {d} MiB total, CUDA reports {d} MiB free, usable (with NVML) {d} MiB\n", .{ gpu.info.deviceName(), info.total >> 20, info.free >> 20, (try gpu.freeVram()) >> 20 });
         }
+        if (offload) |mode| {
+            self.load_options.offload = try ink.OffloadMode.parse(mode);
+        } else if (eql(u8, cmd, "cpumoetest")) self.load_options.offload = .all;
+        if (streams) |count| {
+            self.load_options.n_streams = try std.fmt.parseInt(usize, count, 10);
+            if (self.load_options.n_streams == 0 or self.load_options.n_streams > ink.MAX_STREAMS) return error.InvalidStreamCount;
+        }
+        if (draft_n) |width| self.draft.chain = try std.fmt.parseInt(usize, width, 10);
+        if (draft_tree) |width| self.draft.tree = try std.fmt.parseInt(usize, width, 10);
+        try self.draft.validate();
+
+        if (eql(u8, cmd, "smoke") and argv.len == 1) return smoke(self);
         if (argv.len < 2) return self.usage();
+        if (eql(u8, cmd, "attnbench") and argv.len <= 4)
+            return attnBench(self, try parseTokens(argv[1]), if (argv.len >= 3) try KvPair.parse(argv[2]) else .{}, try position(argv, 3, 200));
         const model = argv[1];
         if (eql(u8, cmd, "pack-3090") and argv.len >= 3) return pack3090(self, model, argv[2], argv[3..]);
         if (eql(u8, cmd, "inspect")) return inspect(self, model);
@@ -97,6 +146,14 @@ const Cli = struct {
             .k = if (k.len == 0) common else try KvType.parse(k),
             .v = if (v.len == 0) common else try KvType.parse(v),
         };
+        if (eql(u8, cmd, "serve")) return serve(self, model, argv[2..], kv);
+        if (eql(u8, cmd, "partest") and argv.len <= 3) return parTest(self, model, kv, try position(argv, 2, 128));
+        if (eql(u8, cmd, "visiontest") and argv.len >= 3 and argv.len <= 4) return visionTest(self, model, kv, argv[2], try position(argv, 3, 400));
+        if (eql(u8, cmd, "cpumoetest") and argv.len == 2) return cpuMoeTest(self, model, kv);
+        if (eql(u8, cmd, "chaintest") and argv.len == 2) return chainTest(self, model, kv);
+        if (eql(u8, cmd, "kvstudy") and argv.len <= 3) return kvStudy(self, model, try position(argv, 2, 32768));
+        if (eql(u8, cmd, "gemmtest") and argv.len == 2) return gemmTest(self, model, kv);
+        if (eql(u8, cmd, "specbench") and argv.len <= 3) return specBench(self, model, kv, if (argv.len > 2) try parseTokens(argv[2]) else 4096);
         if (eql(u8, cmd, "generate")) return generate(self, model, argv[2..], kv);
         if (eql(u8, cmd, "spectest") and argv.len >= 3) return specTest(self, model, argv[2], argv[3..], kv);
         if (eql(u8, cmd, "bench")) return bench(self, model, argv[2..], kv, list);
@@ -110,6 +167,13 @@ const Cli = struct {
         try self.err.writeAll(
             "InklingEngine " ++ version ++ " - Inkling 2 Mini inference on NVIDIA GPUs\n\n" ++
                 "usage: inkling [--top-k 4..8] [--kv K[:V] | --kv-k K --kv-v V] COMMAND\n" ++
+                "  engine: --offload auto|off|all|N --parallel 1..8 --lora PATH --draft PATH\n" ++
+                "  serve MODEL [--mmproj PATH] [--ctx 131072] [--host 127.0.0.1] [--port 8080]\n" ++
+                "    [--api-key K] [--model-id ID] [--insecure-no-auth] [--cors] [--silent]\n" ++
+                "    [--reasoning-budget N] [--no-loop-guard] [--temp 0.8] [--top-p 0.95] [--top-k 40]\n" ++
+                "    [--min-p 0.05] [--repeat-penalty 1.0] [--repeat-last-n 64]\n" ++
+                "  smoke | attnbench DEPTH [q6] [200] | partest MODEL [128] | visiontest MODEL MMPROJ [400]\n" ++
+                "  cpumoetest MODEL | chaintest MODEL | kvstudy MODEL [32768] | gemmtest MODEL | specbench MODEL [4096]\n" ++
                 "  pack-3090 INPUT.gguf OUTPUT.ink3090 [--profile=0|1]\n" ++
                 "  version | vraminfo | inspect MODEL | tokenize MODEL FILE [--special]\n" ++
                 "  rendertest CASES | codectest MODEL [OUT_DIR] | cachetest MODEL\n" ++
@@ -418,29 +482,11 @@ const FirstToken = struct {
     }
 };
 
-const DraftArgs = struct {
-    path: ?[]const u8 = null,
-    options: ink.DraftOptions = .{},
-
-    fn parse(self: *DraftArgs, flag: Flag, it: *Args) !bool {
-        if (eql(u8, flag.name, "--draft")) {
-            self.path = try flag.take(it);
-        } else if (eql(u8, flag.name, "--draft-n")) {
-            self.options.chain = try parseTokens(try flag.take(it));
-        } else if (eql(u8, flag.name, "--draft-tree")) {
-            self.options.tree = try parseTokens(try flag.take(it));
-        } else return false;
-        try self.options.validate();
-        return true;
-    }
-};
-
 fn generate(cli: Cli, model: []const u8, args: []const []const u8, kv: KvPair) !void {
     var params = sampling(cli.env);
     var ctx: usize = 16384;
     var prompt: ?[]const u8 = null;
     var n_gen: ?usize = null;
-    var draft: DraftArgs = .{};
     var it: Args = .{ .items = args };
     while (it.next()) |arg| {
         const flag = Flag.parse(arg);
@@ -450,8 +496,6 @@ fn generate(cli: Cli, model: []const u8, args: []const []const u8, kv: KvPair) !
             params.seed = try std.fmt.parseInt(u64, try flag.take(&it), 10);
         } else if (eql(u8, flag.name, "--ctx")) {
             ctx = try parseTokens(try flag.take(&it));
-        } else if (try draft.parse(flag, &it)) {
-            continue;
         } else if (std.mem.startsWith(u8, flag.name, "--")) {
             return error.UnknownGenerateOption;
         } else if (prompt == null) {
@@ -463,7 +507,7 @@ fn generate(cli: Cli, model: []const u8, args: []const []const u8, kv: KvPair) !
     const raw = prompt orelse return cli.usage();
     var eng = try cli.load(model, ctx, kv);
     defer eng.deinit();
-    if (draft.path) |path| try eng.setDraft(path, draft.options);
+    try cli.loadDraft(&eng);
     var tok = try cli.tokenizer(model);
     defer tok.deinit();
     const file = Dir.cwd().readFileAlloc(cli.io, raw, cli.a, .unlimited) catch null;
@@ -527,7 +571,7 @@ fn specTest(cli: Cli, model: []const u8, draft: []const u8, args: []const []cons
     try cli.out.flush();
     const widths: []const usize = if (tree) |w| if (w == 0) &.{0} else &.{ 0, w } else &.{ 0, 8, 12, 16 };
     for (widths) |w| {
-        var options: ink.DraftOptions = .{ .tree = w, .profile_tree = profile_tree and w != 0 };
+        var options: ink.DraftOptions = .{ .chain = cli.draft.chain, .tree = w, .profile_tree = profile_tree and w != 0 };
         try eng.setDraft(draft, options);
         cli.a.free(try eng.generate(ids, 4, &greedy, null));
         try eng.reset();
@@ -599,7 +643,6 @@ fn bench(cli: Cli, model: []const u8, args: []const []const u8, default_kv: KvPa
     var chosen_ctx: ?usize = null;
     var fill: []usize = try a.dupe(usize, &.{0});
     var n_gen: usize = 128;
-    var draft: DraftArgs = .{};
     var it: Args = .{ .items = args };
     while (it.next()) |arg| {
         const flag = Flag.parse(arg);
@@ -612,7 +655,7 @@ fn bench(cli: Cli, model: []const u8, args: []const []const u8, default_kv: KvPa
             for (fill) |*dest| dest.* = try parseTokens(parts.next().?);
         } else if (eql(u8, flag.name, "--gen")) {
             n_gen = try parseTokens(try flag.take(&it));
-        } else if (!try draft.parse(flag, &it)) return error.UnknownBenchmarkOption;
+        } else return error.UnknownBenchmarkOption;
     }
     if (n_gen < 1 or n_gen > 2000) return error.InvalidBenchmarkGenerationLength;
     std.mem.sort(usize, fill, {}, std.sort.asc(usize));
@@ -660,7 +703,7 @@ fn bench(cli: Cli, model: []const u8, args: []const []const u8, default_kv: KvPa
         const load_start = Io.Timestamp.now(cli.io, .awake);
         var eng = try cli.load(model, ctx, kv);
         defer eng.deinit();
-        if (draft.path) |path| try eng.setDraft(path, draft.options);
+        try cli.loadDraft(&eng);
         const info = try eng.gpu.vram();
         const per_token = ink.kvBytesPerToken(&eng.cfg, kv.k, kv.v);
         try cli.out.print("\nKV {s}: {d:.1} KiB/token, {d:.2} GiB at this context | loaded in {d:.3} s, VRAM in use {d:.1} / {d:.1} GiB ({s})\n", .{
@@ -1144,4 +1187,683 @@ fn validateSteps(cli: Cli, eng: *Engine, dir: []const u8, ids: []const u32, ref:
     });
     for (eng.schedule) |pass| try cli.out.print(" {d}:{d:.3}", .{ pass.slot, worst[pass.slot] });
     try cli.out.writeByte('\n');
+}
+
+fn position(args: []const []const u8, index: usize, fallback: usize) !usize {
+    return if (args.len > index) std.fmt.parseInt(usize, args[index], 10) else fallback;
+}
+
+fn serve(cli: Cli, model: []const u8, args: []const []const u8, kv: KvPair) !void {
+    var opts: server.Options = .{
+        .model_path = model,
+        .model_id = std.fs.path.stem(model),
+        .api_key = cli.env.get("INKLING_API_KEY"),
+    };
+    var context: usize = 131072;
+    var mmproj: ?[]const u8 = null;
+    var it: Args = .{ .items = args };
+    while (it.next()) |arg| {
+        const flag = Flag.parse(arg);
+        const Option = enum {
+            @"--host",
+            @"--port",
+            @"--ctx",
+            @"--mmproj",
+            @"--model-id",
+            @"--api-key",
+            @"--insecure-no-auth",
+            @"--cors",
+            @"--silent",
+            @"--reasoning-budget",
+            @"--no-loop-guard",
+            @"--temp",
+            @"--top-p",
+            @"--top-k",
+            @"--min-p",
+            @"--repeat-penalty",
+            @"--repeat-last-n",
+        };
+        switch (std.meta.stringToEnum(Option, flag.name) orelse return error.UnknownServeOption) {
+            .@"--host" => opts.host = try flag.take(&it),
+            .@"--port" => opts.port = try std.fmt.parseInt(u16, try flag.take(&it), 10),
+            .@"--ctx" => context = try parseTokens(try flag.take(&it)),
+            .@"--mmproj" => mmproj = try flag.take(&it),
+            .@"--model-id" => opts.model_id = try flag.take(&it),
+            .@"--api-key" => {
+                const key = try flag.take(&it);
+                if (key.len == 0 or std.mem.startsWith(u8, key, "--")) return error.MissingApiKey;
+                opts.api_key = key;
+            },
+            .@"--insecure-no-auth", .@"--cors", .@"--silent", .@"--no-loop-guard" => |boolean| {
+                if (flag.value != null) return error.UnexpectedOptionValue;
+                switch (boolean) {
+                    .@"--insecure-no-auth" => opts.insecure_no_auth = true,
+                    .@"--cors" => opts.cors = true,
+                    .@"--silent" => opts.silent = true,
+                    .@"--no-loop-guard" => opts.loop_guard = false,
+                    else => unreachable,
+                }
+            },
+            .@"--reasoning-budget" => opts.reasoning_budget = try std.fmt.parseInt(usize, try flag.take(&it), 10),
+            .@"--temp" => opts.defaults.temperature = try std.fmt.parseFloat(f32, try flag.take(&it)),
+            .@"--top-p" => opts.defaults.top_p = try std.fmt.parseFloat(f32, try flag.take(&it)),
+            .@"--top-k" => opts.defaults.top_k = try std.fmt.parseInt(i32, try flag.take(&it), 10),
+            .@"--min-p" => opts.defaults.min_p = try std.fmt.parseFloat(f32, try flag.take(&it)),
+            .@"--repeat-penalty" => opts.defaults.repeat_penalty = try std.fmt.parseFloat(f32, try flag.take(&it)),
+            .@"--repeat-last-n" => opts.defaults.repeat_last_n = try std.fmt.parseInt(i32, try flag.take(&it), 10),
+        }
+    }
+    const d = opts.defaults;
+    if (!std.math.isFinite(d.temperature) or d.temperature < 0 or
+        !(d.top_p > 0 and d.top_p <= 1) or !(d.min_p >= 0 and d.min_p <= 1) or
+        d.top_k < 0 or !std.math.isFinite(d.repeat_penalty) or d.repeat_penalty <= 0 or
+        d.repeat_last_n < 0 or d.repeat_last_n > 1024) return error.InvalidSamplingDefaults;
+    _ = try server.Auth.init(opts.host, opts.api_key, opts.insecure_no_auth);
+    var eng = try cli.load(model, context, kv);
+    defer eng.deinit();
+    if (mmproj) |path| try eng.loadVision(path);
+    try cli.loadDraft(&eng);
+    try server.serve(cli.a, cli.io, &eng, opts);
+}
+
+fn parTest(cli: Cli, model: []const u8, kv: KvPair, n_gen: usize) !void {
+    if (n_gen == 0) return error.InvalidGenerationLength;
+    var eng = try cli.load(model, 16384, kv);
+    defer eng.deinit();
+    var tok = try cli.tokenizer(model);
+    defer tok.deinit();
+    const topics = [_][]const u8{
+        "Write a Python function that returns the n-th Fibonacci number iteratively, with a short docstring.",
+        "Explain in a few paragraphs why the sky is blue.",
+        "List the planets of the solar system with one fact about each.",
+        "Write a haiku about GPUs, then explain it.",
+        "What are the main differences between TCP and UDP?",
+        "Give me a recipe for a simple tomato pasta.",
+        "Summarize the plot of a heist movie you invent, in five sentences.",
+        "Write a Rust function that reverses the words of a sentence.",
+    };
+    const n = eng.nStreams();
+    const a = cli.permanent;
+    const params = sampling(cli.env);
+    var rows: [ink.MAX_STREAMS]usize = undefined;
+    var prompts: [ink.MAX_STREAMS][]const u32 = undefined;
+    for (0..n) |s| {
+        rows[s] = s;
+        const input = try std.json.Stringify.valueAlloc(a, .{.{ .role = "user", .content = topics[s] }}, .{});
+        const messages = try std.json.parseFromSliceLeaky([]std.json.Value, a, input, .{});
+        var rendered = try core.chat.renderPrompt(a, messages, null, .{ .float = 0 });
+        defer rendered.deinit(a);
+        prompts[s] = try tok.encodePrompt(a, rendered.text, rendered.user);
+        if (prompts[s].len +| n_gen > eng.n_ctx) return error.ContextExceeded;
+    }
+    const alone = try a.alloc(u32, n * n_gen);
+    const batch = try a.alloc(u32, n * n_gen);
+    for (0..n) |s| {
+        _ = try eng.parBegin(s, prompts[s], &.{}, &params);
+        for (alone[s * n_gen ..][0..n_gen]) |*id| try eng.parStep(rows[s..][0..1], @as(*[1]u32, id));
+    }
+    for (0..n) |s| {
+        const reused = try eng.parBegin(s, prompts[s], &.{}, &params);
+        if (reused + 1 != prompts[s].len) {
+            try cli.err.print("stream {d}: expected {d} prompt tokens from cache, got {d}\n", .{ s, prompts[s].len - 1, reused });
+            return error.IncompletePromptReuse;
+        }
+    }
+    var sampled: [ink.MAX_STREAMS]u32 = undefined;
+    const start: Io.Timestamp = .now(cli.io, .awake);
+    for (0..n_gen) |step| {
+        try eng.parStep(rows[0..n], sampled[0..n]);
+        for (sampled[0..n], 0..) |id, s| batch[s * n_gen + step] = id;
+    }
+    const dt = cli.elapsed(start);
+    var exact = true;
+    for (0..n) |s| {
+        const same = std.mem.indexOfDiff(u32, alone[s * n_gen ..][0..n_gen], batch[s * n_gen ..][0..n_gen]) orelse n_gen;
+        exact = exact and same == n_gen;
+        try cli.out.print("stream {d}: batched = alone for {d}/{d} tokens\n", .{ s, same, n_gen });
+    }
+    try cli.out.print("{d} streams x {d} tokens: {d:.1} tok/s in total, {d:.1} tok/s per stream, {d:.2} ms per step\n", .{
+        n, n_gen, number(n * n_gen) / dt, number(n_gen) / dt, dt * 1e3 / number(n_gen),
+    });
+    try eng.selectStream(0);
+    const single_start: Io.Timestamp = .now(cli.io, .awake);
+    const single, const reused = try eng.generateEx(prompts[0], n_gen, &params, null);
+    defer cli.a.free(single);
+    const same = std.mem.indexOfDiff(u32, single, batch[0..n_gen]) orelse n_gen;
+    try cli.out.print("single stream: {d:.1} tok/s; stream 0 agrees with it for {d}/{d} tokens ({d} of {d} prompt tokens cached)\n", .{
+        number(n_gen) / cli.elapsed(single_start), same, n_gen, reused, prompts[0].len,
+    });
+    const raw = try tok.decode(a, batch[(n - 1) * n_gen ..], true);
+    const text = try core.utf8Lossy(a, raw);
+    var view = (try std.unicode.Utf8View.init(text)).iterator();
+    for (0..240) |_| _ = view.nextCodepoint() orelse break;
+    for (text[0..view.i]) |*c| if (c.* == '\n') {
+        c.* = ' ';
+    };
+    try cli.out.print("stream {d}: {s}\n", .{ n - 1, text[0..view.i] });
+    if (!exact) {
+        if (n <= 6 or cli.env.contains("INKLING_NO_MV_B")) return error.BatchedStepsDiffer;
+        try cli.out.writeAll("note: with more than 6 streams the projections use another kernel; run with INKLING_NO_MV_B=1 for an exact comparison\n");
+    }
+}
+
+fn visionTest(cli: Cli, model: []const u8, kv: KvPair, mmproj: []const u8, n: usize) !void {
+    if (n == 0 or n > ink.image.max_dimension) return error.InvalidImageDimensions;
+    var eng = try cli.load(model, 4096, kv);
+    defer eng.deinit();
+    try eng.loadVision(mmproj);
+    const pixels = try cli.a.alloc(f32, n * n * 3);
+    defer cli.a.free(pixels);
+    const center: f32 = @as(f32, @floatFromInt(n)) / 2;
+    const max_dist = @sqrt(2.0) * center;
+    for (0..n) |y| for (0..n) |x| {
+        const dx = @as(f32, @floatFromInt(x)) - center;
+        const dy = @as(f32, @floatFromInt(y)) - center;
+        const hue = std.math.atan2(dy, dx) / (2 * std.math.pi);
+        const sat = @min(1, @sqrt(dx * dx + dy * dy) / max_dist);
+        const h6 = (hue + @as(f32, if (hue < 0) 1 else 0)) * 6;
+        const sector: u32 = @intFromFloat(h6);
+        const frac = h6 - @as(f32, @floatFromInt(sector));
+        const p = 1 - sat;
+        const q = 1 - sat * frac;
+        const t = 1 - sat * (1 - frac);
+        pixels[(y * n + x) * 3 ..][0..3].* = switch (sector % 6) {
+            0 => .{ 1, t, p },
+            1 => .{ q, 1, p },
+            2 => .{ p, 1, t },
+            3 => .{ p, q, 1 },
+            4 => .{ t, p, 1 },
+            else => .{ 1, p, q },
+        };
+    };
+    const cfg = eng.vision().?.config;
+    const grid = std.math.divCeil(usize, n, cfg.patch * cfg.merge) catch unreachable;
+    var embed = try eng.encodePixels(n, n, grid * cfg.merge, grid * cfg.merge, pixels, @splat(0));
+    defer embed.deinit();
+    const w = eng.cfg.n_embd;
+    try cli.out.print("projected {{{d}, {d}}}\n", .{ w, embed.n });
+    for ([_]usize{ 0, @min(1, embed.n - 1), @min(2, embed.n - 1), embed.n -| 3, embed.n -| 2, embed.n - 1 }) |i| {
+        const row = embed.data[i * w ..][0..w];
+        try cli.out.print("  [{d: >11.4}, {d: >11.4}, {d: >11.4}, ..., {d: >11.4}, {d: >11.4}, {d: >11.4}]\n", .{ row[0], row[1], row[2], row[w - 3], row[w - 2], row[w - 1] });
+    }
+    var sum: f64 = 0;
+    for (embed.data) |x| sum += x;
+    try cli.out.print("  sum = {d:.6}\n", .{sum});
+    for ([_]usize{ 640, 1280, 2560 }) |side| {
+        const rgb = try cli.a.alloc(u8, side * side * 3);
+        defer cli.a.free(rgb);
+        @memset(rgb, 128);
+        const img: ink.Image = .{ .width = side, .height = side, .rgb = rgb };
+        var warm = try eng.encodeImage(&img);
+        warm.deinit();
+        const start: Io.Timestamp = .now(cli.io, .awake);
+        var result = try eng.encodeImage(&img);
+        defer result.deinit();
+        try cli.out.print("encode {d}x{d}: {d} tokens in {d:.1} ms\n", .{ side, side, result.n, cli.elapsed(start) * 1e3 });
+    }
+}
+
+fn cpuMoeTest(cli: Cli, model: []const u8, kv: KvPair) !void {
+    var eng = try cli.load(model, 4096, kv);
+    defer eng.deinit();
+    const comparisons = try eng.testCpuMoe(4);
+    defer cli.a.free(comparisons);
+    for (comparisons) |r| try cli.out.print("layer {d: >2}: relative RMS |cpu - gpu| = {e:.2} (max |y| {d:.3})\n", .{ r.layer, r.relative_rms, r.max_abs });
+    for ([_]usize{ comparisons[0].layer, comparisons[comparisons.len - 1].layer }) |layer| {
+        const r = try eng.benchCpuMoe(layer, 200);
+        try cli.out.print("layer {d: >2}: {d:.0} us per visit, {d:.1} GB/s of expert weights (plain parallel read: {d:.1} GB/s)\n", .{ layer, r.us, r.gbs, r.raw_gbs });
+    }
+    const before = eng.cpuMoeStats().?.calls;
+    const tokens = try eng.generate(&.{ 1000, 1001, 1002 }, 8, &.greedy(), null);
+    defer cli.a.free(tokens);
+    const calls = eng.cpuMoeStats().?.calls - before;
+    if (calls == 0 or tokens.len != 8) return error.CpuMoeGraphDidNotRun;
+    try cli.out.print("CUDA Graph: {d} generated tokens, {d} CPU MoE visits\n", .{ tokens.len, calls });
+}
+
+fn gemmTest(cli: Cli, model: []const u8, kv: KvPair) !void {
+    var eng = try cli.load(model, 4096, kv);
+    defer eng.deinit();
+    for ([_]usize{ 1, 37, 64, 512 }) |rows| {
+        const r = try eng.testGemm(0, rows, 20);
+        const flops = 2 * number(rows) * 2304 * (6528 + 2048);
+        try cli.out.print("T={d: >4}: max |gemm - matvec| = {e:.3} (max |y| {d:.2}) | {d:.3} ms = {d:.1} TOPS\n", .{
+            rows, r.max_error, r.max_abs, r.ms, flops / r.ms / 1e9,
+        });
+    }
+}
+
+fn chainTest(cli: Cli, model: []const u8, kv: KvPair) !void {
+    var eng = try cli.load(model, 8192, kv);
+    defer eng.deinit();
+    var tok = try cli.tokenizer(model);
+    defer tok.deinit();
+    const base = try tok.encode(cli.a, @embedFile("bench_corpus"), false);
+    defer cli.a.free(base);
+    const offset = 800;
+    const Compare = struct {
+        rows: []f32,
+
+        fn collect(ctx: *anyopaque, pos: usize, row: []const f32) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            @memcpy(self.rows[(pos - offset) * row.len ..][0..row.len], row);
+        }
+    };
+    const nv = eng.cfg.n_vocab_unpadded;
+    const buffer = try cli.a.alloc(f32, 8 * nv);
+    defer cli.a.free(buffer);
+    for ([_]usize{ 1, 2, 3, 5, 8 }) |n| {
+        var cmp: Compare = .{ .rows = buffer };
+        const ids = base[offset..][0..n];
+        try eng.prefillFresh(base[0..offset]);
+        try ink.prefill.run(&eng, ids, offset, .{ .context = &cmp, .call = Compare.collect }, null);
+        try eng.prefillFresh(base[0..offset]);
+        var kl_max: f64 = 0;
+        var agreements: usize = 0;
+        for (ids, 0..) |id, i| {
+            const row = try eng.step(id, offset + i, null);
+            defer cli.a.free(row);
+            const kl, const agree = klTop1(buffer[i * nv ..][0..nv], row);
+            kl_max = @max(kl_max, kl);
+            agreements += @intFromBool(agree);
+        }
+        try cli.out.print("T={d}: max KL(step || chain) {d:.5}, argmax agree {d}/{d}\n", .{ n, kl_max, agreements, n });
+        if (agreements != n or !std.math.isFinite(kl_max)) return error.ChainLogitsDiffer;
+    }
+}
+
+fn kvStudy(cli: Cli, model: []const u8, n: usize) !void {
+    if (n == 0) return error.InvalidTokenCount;
+    const a = cli.permanent;
+    var tok = try cli.tokenizer(model);
+    defer tok.deinit();
+    var ids: std.ArrayList(u32) = .empty;
+    for ([_][]const u8{ "reference/src/docs", "reference/src/src" }) |path| {
+        var dir = Dir.cwd().openDir(cli.io, path, .{ .iterate = true }) catch |err| {
+            if (err == error.FileNotFound) return error.KvStudyNeedsReferenceCheckout;
+            return err;
+        };
+        defer dir.close(cli.io);
+        var walk = try dir.walk(cli.a);
+        defer walk.deinit();
+        var paths: std.ArrayList([]const u8) = .empty;
+        while (try walk.next(cli.io)) |entry| {
+            if (entry.kind != .file) continue;
+            const ext = std.fs.path.extension(entry.basename);
+            if (eql(u8, ext, ".md") or eql(u8, ext, ".cpp") or eql(u8, ext, ".h"))
+                try paths.append(a, try a.dupe(u8, entry.path));
+        }
+        std.mem.sort([]const u8, paths.items, {}, struct {
+            fn less(_: void, first: []const u8, second: []const u8) bool {
+                return std.mem.lessThan(u8, first, second);
+            }
+        }.less);
+        for (paths.items) |file| {
+            const data = try dir.readFileAlloc(cli.io, file, cli.a, .unlimited);
+            defer cli.a.free(data);
+            if (!std.unicode.utf8ValidateSlice(data)) continue;
+            const joined = try std.mem.concat(cli.a, u8, &.{ data, "\n\n" });
+            defer cli.a.free(joined);
+            const tokens = try tok.encode(cli.a, joined, false);
+            defer cli.a.free(tokens);
+            try ids.appendSlice(a, tokens);
+            if (ids.items.len >= n) break;
+        }
+        if (ids.items.len >= n) break;
+    }
+    if (ids.items.len < n) return error.InsufficientKvStudyCorpus;
+
+    const Eval = struct {
+        stride: usize,
+        base: []f32,
+        kls: []f64 = &.{},
+        agree: usize = 0,
+
+        fn row(ctx: *anyopaque, pos: usize, values: []const f32) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if ((pos + 1) % self.stride != 0) return;
+            const i = pos / self.stride;
+            const reference = self.base[i * values.len ..][0..values.len];
+            if (self.kls.len == 0) {
+                @memcpy(reference, values);
+            } else {
+                const kl, const agree = klTop1(values, reference);
+                if (!std.math.isFinite(kl)) return error.NonFiniteKl;
+                self.kls[i] = kl;
+                self.agree += @intFromBool(agree);
+            }
+        }
+    };
+    const stride = @max(1, n / 2048);
+    const count = n / stride;
+    const base = try cli.a.alloc(f32, count * tok.nVocab());
+    defer cli.a.free(base);
+    var eval: Eval = .{ .stride = stride, .base = base };
+    {
+        var eng = try cli.load(model, @max(1024, n) * cli.load_options.n_streams, .{ .k = .f16, .v = .f16 });
+        defer eng.deinit();
+        try eng.prefillEach(ids.items[0..n], .{ .context = &eval, .call = Eval.row });
+    }
+    try cli.out.print("== {d} tokens of llama.cpp docs + sources, KL against the f16 cache at {d} positions\n", .{ n, count });
+    var env = try cli.env.clone(cli.a);
+    defer env.deinit();
+    var variant = cli;
+    variant.env = &env;
+    if (env.get("INKLING_KVSTUDY_FAKE")) |spec| {
+        var kv = std.mem.splitScalar(u8, spec, ':');
+        const k = kv.first();
+        try env.put("INKLING_KQ", k);
+        try env.put("INKLING_VQ", kv.next() orelse k);
+    }
+    const kls = try cli.a.alloc(f64, count);
+    defer cli.a.free(kls);
+    var pairs = std.mem.splitScalar(u8, env.get("INKLING_KVSTUDY") orelse "f16,q8,q6,q6:q5,q5,q4,q8:q6,q8:q4,q6:q4,q4:q6", ',');
+    while (pairs.next()) |pair| {
+        const kv = try KvPair.parse(pair);
+        var eng = try variant.load(model, @max(1024, n) * cli.load_options.n_streams, kv);
+        defer eng.deinit();
+        eval.kls = kls;
+        eval.agree = 0;
+        try eng.prefillEach(ids.items[0..n], .{ .context = &eval, .call = Eval.row });
+        var sum: f64 = 0;
+        var late: f64 = 0;
+        for (kls, 0..) |kl, j| {
+            sum += kl;
+            if (j >= 3 * count / 4) late += kl;
+        }
+        std.mem.sort(f64, kls, {}, std.sort.asc(f64));
+        try cli.out.print("  K {s: <3} V {s: <3} {d: >6.2} KB/token  mean KL {d:.5} (last quarter {d:.5})  p99 {d:.4}  top-1 {d:.2}%\n", .{
+            @tagName(kv.k),                           @tagName(kv.v),                       number(ink.kvBytesPerToken(&eng.cfg, kv.k, kv.v)) / 1024,
+            sum / number(count),                      late / number(count - 3 * count / 4), kls[count * 99 / 100],
+            100 * number(eval.agree) / number(count),
+        });
+    }
+}
+
+fn specBench(cli: Cli, model: []const u8, kv: KvPair, depth: usize) !void {
+    var eng = try cli.load(model, @max(1024, try std.math.add(usize, depth, 64)) * cli.load_options.n_streams, kv);
+    defer eng.deinit();
+    var tok = try cli.tokenizer(model);
+    defer tok.deinit();
+    const corpus = try tok.encode(cli.a, @embedFile("bench_corpus"), false);
+    defer cli.a.free(corpus);
+    const fill = try cli.a.alloc(u32, depth);
+    defer cli.a.free(fill);
+    for (fill, 0..) |*id, i| id.* = corpus[i % corpus.len];
+    try eng.prefillFresh(fill);
+    var parts = std.mem.splitScalar(u8, cli.env.get("INKLING_SPEC_TS") orelse "1,2,3,4,5,6,8,12,16", ',');
+    var rows: std.ArrayList(usize) = .empty;
+    while (parts.next()) |part| try rows.append(cli.permanent, try std.fmt.parseInt(usize, std.mem.trim(u8, part, &std.ascii.whitespace), 10));
+    const times = try cli.a.alloc(f64, rows.items.len);
+    defer cli.a.free(times);
+    const dec = try eng.benchVerify(depth, rows.items, times, 50);
+    try cli.out.print("depth {s}: decode step {d:.2} ms ({d:.1} tok/s)\n", .{ try fmtTokens(cli.permanent, depth), dec, 1e3 / dec });
+    try cli.out.print("{s: >4} {s: >10} {s: >10} {s: >16}\n", .{ "t", "verify ms", "x decode", "break-even acc" });
+    for (rows.items, times) |n, ms| try cli.out.print("{d: >4} {d: >10.2} {d: >10.2} {d: >16.2}\n", .{ n, ms, ms / dec, ms / dec });
+}
+
+fn smoke(cli: Cli) !void {
+    const gpu = try cuda.Gpu.init(cli.a, cli.io, 0, core.fatbin, false);
+    defer gpu.deinit();
+    const info = gpu.info;
+    try cli.out.print("GPU 0: {s} | sm_{d}{d} | {d} SMs | {d:.1} GiB | L2 {d} MiB\n", .{
+        info.deviceName(), info.compute_capability.major, info.compute_capability.minor, info.sm_count, gib(info.total_mem), info.l2_bytes >> 20,
+    });
+    {
+        const n = 1 << 20;
+        const x = try cli.a.alloc(f32, n);
+        defer cli.a.free(x);
+        const y = try cli.a.alloc(f32, n);
+        defer cli.a.free(y);
+        for (x, y, 0..) |*xx, *yy, j| {
+            const v: f32 = @floatFromInt(j);
+            xx.* = v * 0.5;
+            yy.* = 1 - v;
+        }
+        var dx = try gpu.upload(std.mem.sliceAsBytes(x));
+        defer dx.deinit();
+        var dy = try gpu.upload(std.mem.sliceAsBytes(y));
+        defer dy.deinit();
+        const axpy = try ink.lora.DynamicKernel.resolve(gpu, "ink_axpy_f32");
+        try axpy.launch(gpu, .{ n / 256, 1, 1 }, 256, &.{ .{ .F32 = 2 }, .{ .Ptr = dx.ptr() }, .{ .Ptr = dy.ptr() }, .{ .Ptr = n } });
+        const out = try gpu.readF32(dy.ptr(), n);
+        defer cli.a.free(out);
+        var bad: usize = 0;
+        for (out, x, y) |got, xx, yy| bad += @intFromBool(!std.math.isFinite(got) or @abs(got - (2 * xx + yy)) > 1e-3);
+        try cli.out.print("axpy: {d} mismatch\n", .{bad});
+        if (bad != 0) return error.AxpyMismatch;
+    }
+    try loraCheck(cli, gpu);
+    try cli.out.writeAll("lora kernels: 0 mismatch\n");
+
+    const bytes = 2 << 30;
+    var src = try gpu.allocZeroed(bytes);
+    defer src.deinit();
+    var sink = try gpu.allocZeroed(4096 * @sizeOf(u32));
+    defer sink.deinit();
+    const read = try ink.lora.DynamicKernel.resolve(gpu, "ink_read_bw");
+    const sms: u32 = @intCast(info.sm_count);
+    var best = std.math.inf(f64);
+    for (0..6) |_| {
+        const start: Io.Timestamp = .now(cli.io, .awake);
+        try read.launch(gpu, .{ sms * 8, 1, 1 }, 512, &.{ .{ .Ptr = src.ptr() }, .{ .Ptr = bytes / 16 }, .{ .Ptr = sink.ptr() } });
+        try gpu.sync();
+        best = @min(best, cli.elapsed(start));
+    }
+    try cli.out.print("DRAM read bandwidth: {d:.0} GB/s (decode roofline)\n", .{bytes / best / 1e9});
+    for ([_]usize{ 1, 4, 12, 24, 48 }) |mb| {
+        const slab = mb << 20;
+        const n = @min(bytes / slab, 64);
+        best = std.math.inf(f64);
+        for (0..3) |_| {
+            const start: Io.Timestamp = .now(cli.io, .awake);
+            for (0..n) |j| try read.launch(gpu, .{ @min(@as(u32, @intCast(slab / 8192)), sms * 8), 1, 1 }, 512, &.{
+                .{ .Ptr = src.sliceOffset(j * slab) }, .{ .Ptr = slab / 16 }, .{ .Ptr = sink.ptr() },
+            });
+            try gpu.sync();
+            best = @min(best, cli.elapsed(start) / number(n));
+        }
+        try cli.out.print("  {d: >2} MiB slab: {d:.1} us/kernel = {d:.0} GB/s\n", .{ mb, best * 1e6, number(slab) / best / 1e9 });
+    }
+    const rows = (24 << 20) / 1152;
+    for ([_][:0]const u8{ "ink_pattern_bw8", "ink_pattern_bw4", "ink_pattern_bw2", "ink_pattern_bw8s" }, 0..) |name, j| {
+        const kernel = try ink.lora.DynamicKernel.resolve(gpu, name);
+        const widths: []const u32 = if (j == 3) &.{ 1, 2 } else &.{ 2, 4, 6 };
+        for (widths) |width| {
+            const slab = rows * @as(usize, if (j == 3) 1296 else 1152);
+            const blocks = sms * (if (j == 3) 4 else width);
+            best = std.math.inf(f64);
+            for (0..3) |_| {
+                const start: Io.Timestamp = .now(cli.io, .awake);
+                for (0..64) |s| {
+                    const args: [4]cuda.Arg = .{ .{ .Ptr = src.sliceOffset(s * slab) }, .{ .I32 = rows }, .{ .Ptr = sink.ptr() }, .{ .U32 = width } };
+                    try kernel.launch(gpu, .{ blocks, 1, 1 }, 256, args[0..if (j == 3) 4 else 3]);
+                }
+                try gpu.sync();
+                best = @min(best, cli.elapsed(start) / 64);
+            }
+            if (j == 3) {
+                try cli.out.print("  {s} scales {s}: {d:.1} us = {d:.0} GB/s\n", .{ name, if (width == 1) "separate" else "after row", best * 1e6, number(slab) / best / 1e9 });
+            } else try cli.out.print("  {s} {d} blocks/SM: {d:.1} us = {d:.0} GB/s\n", .{ name, width, best * 1e6, number(slab) / best / 1e9 });
+        }
+    }
+}
+
+fn loraCheck(cli: Cli, gpu: *cuda.Gpu) !void {
+    const k = 2304;
+    const r = 32;
+    const t = 3;
+    const scale: f32 = 2;
+    var rng: std.Random.DefaultPrng = .init(0x2545F4914F6CDD1D);
+    const rand = rng.random();
+    var u = try gpu.allocUninit(t * 4 * r * @sizeOf(f32));
+    defer u.deinit();
+    var args: cuda.abi.LoraArgs = .{ .k = k, .r = r, .u = u.ptr(), .scale = scale, .nseg = 2 };
+    const widths = [_]usize{ 1000, 300 };
+    var dev: [widths.len * 5]cuda.DevBuf = undefined;
+    var used: usize = 0;
+    defer for (dev[0..used]) |*buf| buf.deinit();
+    var expect: [widths.len][]f32 = undefined;
+    var magnitudes: [widths.len]f32 = @splat(0);
+    for (widths, 0..) |n, seg| {
+        const a = cli.permanent;
+        const am = try a.alloc(f16, r * k);
+        const b = try a.alloc(f16, r * n);
+        const xq = try a.alloc(i8, t * k);
+        const xd = try a.alloc(f32, t * k / 32);
+        const y = try a.alloc(f32, t * n);
+        const wanted = try a.alloc(f32, t * n);
+        expect[seg] = wanted;
+        for (am) |*x| x.* = @floatCast((rand.float(f32) * 2 - 1) * 0.05);
+        for (b) |*x| x.* = @floatCast((rand.float(f32) * 2 - 1) * 0.01);
+        for (xq) |*x| x.* = @intFromFloat((rand.float(f32) * 2 - 1) * 127);
+        for (xd) |*x| x.* = 0.01 + rand.float(f32) * 0.02;
+        for (y) |*x| x.* = rand.float(f32) * 2 - 1;
+        for (0..t) |row| {
+            var ax: [r]f32 = @splat(0);
+            for (&ax, 0..) |*sum, j| for (0..k) |i| {
+                sum.* += @as(f32, am[j * k + i]) * @as(f32, @floatFromInt(xq[row * k + i])) * xd[(row * k + i) / 32];
+            };
+            for (0..n) |col| {
+                var delta: f32 = 0;
+                for (ax, 0..) |v, j| delta += @as(f32, b[j * n + col]) * v;
+                delta *= scale * 2;
+                magnitudes[seg] = @max(magnitudes[seg], @abs(delta));
+                wanted[row * n + col] = y[row * n + col] + delta;
+            }
+        }
+        for ([_][]const u8{ std.mem.sliceAsBytes(am), std.mem.sliceAsBytes(b), std.mem.sliceAsBytes(xq), std.mem.sliceAsBytes(xd), std.mem.sliceAsBytes(y) }) |bytes| {
+            dev[used] = try gpu.upload(bytes);
+            used += 1;
+        }
+        const buffers = dev[seg * 5 ..][0..5];
+        args.s[seg] = .{ .a = buffers[0].ptr(), .b = buffers[1].ptr(), .xq = buffers[2].ptr(), .xd = buffers[3].ptr(), .y = buffers[4].ptr(), .n = @intCast(n), .ldy = @intCast(n) };
+    }
+    try (try ink.lora.DynamicKernel.resolve(gpu, "ink_lora_a")).launch(gpu, .{ 2, r, t }, 128, &.{.{ .Lora = args }});
+    try (try ink.lora.DynamicKernel.resolve(gpu, "ink_lora_b32")).launch(gpu, .{ 4, 2, 1 }, 256, &.{ .{ .Lora = args }, .{ .I32 = t } });
+    try (try ink.lora.DynamicKernel.resolve(gpu, "ink_lora_b1")).launch(gpu, .{ 4, 2, t }, 256, &.{.{ .Lora = args }});
+    for (expect, magnitudes, 0..) |wanted, max_delta, seg| {
+        const got = try gpu.readF32(args.s[seg].y, wanted.len);
+        defer cli.a.free(got);
+        for (got, wanted) |actual, reference| {
+            if (!std.math.isFinite(actual) or @abs(actual - reference) > 1e-3 * max_delta) return error.LoraMismatch;
+        }
+    }
+}
+
+fn attnBench(cli: Cli, depth: usize, kv: KvPair, reps: usize) !void {
+    const window = if (cli.env.get("INKLING_WINDOW")) |s| try parseTokens(s) else 0;
+    const nt = if (cli.env.get("INKLING_ATTN_T")) |s| try parseTokens(s) else 1;
+    const ns = if (cli.env.get("INKLING_SPLITS")) |s| try std.fmt.parseInt(u32, s, 10) else if (depth <= 32768) @as(u32, 32) else 64;
+    if (depth == 0 or depth >= std.math.maxInt(i32) - 2048 or window >= std.math.maxInt(i32) - 2048 or
+        reps == 0 or nt == 0 or nt > @min(depth, 2048) or ns == 0 or ns > 64) return error.InvalidAttentionBenchmark;
+    const gpu = try cuda.Gpu.init(cli.a, cli.io, 0, core.fatbin, false);
+    defer gpu.deinit();
+    const cap = if (window > 0) window + 2048 else depth + 16;
+    const rows = @min(depth, cap);
+    var kc = try gpu.allocUninit(cap * 8 * kv.k.headBytes());
+    defer kc.deinit();
+    var vc = try gpu.allocUninit(cap * 8 * kv.v.headBytes());
+    defer vc.deinit();
+    const fill = try ink.lora.DynamicKernel.resolve(gpu, "ink_kv_fill");
+    for ([_]u64{ kc.ptr(), vc.ptr() }, [_]KvType{ kv.k, kv.v }, 1..) |address, format, j| {
+        try fill.launch(gpu, .{ @intCast(rows), 8, 1 }, 128, &.{
+            .{ .Ptr = address },     .{ .I32 = @backingInt(format) },  .{ .I32 = @intCast(cap) }, .{ .I32 = @intCast(rows) },
+            .{ .U32 = @intCast(j) }, .{ .F32 = @floatFromInt(3 - j) },
+        });
+    }
+
+    const width = 24 * 128;
+    const rel = 24 * 16;
+    const stride = 2 * width + rel;
+    var rng: std.Random.DefaultPrng = .init(0x2545F4914F6CDD1D);
+    const rand = rng.random();
+    const qrg = try cli.a.alloc(f32, nt * stride);
+    defer cli.a.free(qrg);
+    for (qrg, 0..) |*x, j| x.* = (rand.float(f32) * 2 - 1) * @as(f32, if (j % stride < width) 3 else if (j % stride < width + rel) 0.5 else 2);
+    const sinks = try cli.a.alloc(f32, nt * 24);
+    defer cli.a.free(sinks);
+    for (sinks) |*x| x.* = (rand.float(f32) * 2 - 1) * 2;
+    var biases: [1024 * 16]f32 = undefined;
+    for (&biases) |*x| x.* = rand.float(f32) - 0.5;
+    var qb = try gpu.upload(std.mem.sliceAsBytes(qrg));
+    defer qb.deinit();
+    var sb = try gpu.upload(std.mem.sliceAsBytes(sinks));
+    defer sb.deinit();
+    var rb = try gpu.upload(std.mem.asBytes(&biases));
+    defer rb.deinit();
+    var step = try gpu.upload(std.mem.asBytes(&[4]i32{ 0, @intCast(depth - nt), 0, 0 }));
+    defer step.deinit();
+
+    var out = try gpu.allocUninit(nt * width * @sizeOf(f32));
+    defer out.deinit();
+    var oq = try gpu.allocUninit(nt * width);
+    defer oq.deinit();
+    var od = try gpu.allocUninit(nt * 24 * 4 * @sizeOf(f32));
+    defer od.deinit();
+    var part = try gpu.allocUninit(nt * 8 * 64 * 3 * 130 * @sizeOf(f32));
+    defer part.deinit();
+    var count = try gpu.allocZeroed(nt * 8 * @sizeOf(u32));
+    defer count.deinit();
+
+    const fmt = @backingInt(kv.k) | (@backingInt(kv.v) << 4);
+    var args = [_]cuda.Arg{
+        .{ .Ptr = qb.ptr() },                  .{ .Ptr = qb.sliceOffset(width * 4) }, .{ .Ptr = sb.ptr() },                          .{ .Ptr = kc.ptr() },
+        .{ .Ptr = vc.ptr() },                  .{ .Ptr = rb.ptr() },                  .{ .Ptr = qb.sliceOffset((width + rel) * 4) }, .{ .Ptr = out.ptr() },
+        .{ .Ptr = oq.ptr() },                  .{ .Ptr = od.ptr() },                  .{ .Ptr = step.ptr() },                        .{ .I32 = @intCast(cap) },
+        .{ .I32 = @intCast(window) },          .{ .I32 = 1024 },                      .{ .Ptr = part.ptr() },                        .{ .Ptr = count.ptr() },
+        .{ .I32 = if (nt > 1) stride else 0 }, .{ .I32 = if (nt > 1) 24 else 0 },     .{ .I32 = fmt },                               .{ .Ptr = 0 },
+        .{ .Ptr = 0 },                         .{ .Ptr = 0 },
+    };
+    const kernels: [2]cuda.Kernel = if (nt == 1) .{ .ink_attn_split, .ink_attn_mma } else .{ .ink_attn_mma, .ink_attn_chain };
+    const grid: [2]u32 = .{ @intCast(nt), @intCast(if (nt > 1) (nt + 4) / 5 else 1) };
+    var results: [2][]f32 = undefined;
+    var obtained: usize = 0;
+    defer for (results[0..obtained]) |row| cli.a.free(row);
+    var timings: [2]f64 = undefined;
+    for (kernels, 0..) |kernel, j| {
+        args[19] = if (kernel == .ink_attn_chain) .{ .I32 = @intCast(nt) } else .{ .Ptr = 0 };
+        const params = args[0..switch (kernel) {
+            .ink_attn_split => 19,
+            .ink_attn_chain => 20,
+            else => 22,
+        }];
+        try gpu.memsetZero(out.ptr(), out.bytes);
+        for (0..3) |_| try gpu.launch3D(kernel, .{ 8, ns, grid[j] }, 128, params);
+        results[j] = try gpu.readF32(out.ptr(), nt * width);
+        obtained += 1;
+        const start: Io.Timestamp = .now(cli.io, .awake);
+        for (0..reps) |_| try gpu.launch3D(kernel, .{ 8, ns, grid[j] }, 128, params);
+        try gpu.sync();
+        timings[j] = cli.elapsed(start) * 1e6 / number(reps);
+    }
+    var mag: f32 = 0;
+    var err: f32 = 0;
+    const per_token = try cli.a.alloc(f32, nt);
+    defer cli.a.free(per_token);
+    for (per_token, 0..) |*worst, j| {
+        worst.* = 0;
+        for (results[0][j * width ..][0..width], results[1][j * width ..][0..width]) |a, b| {
+            if (!std.math.isFinite(a) or !std.math.isFinite(b)) return error.NonFiniteAttentionOutput;
+            mag = @max(mag, @abs(a));
+            worst.* = @max(worst.*, @abs(a - b));
+        }
+        err = @max(err, worst.*);
+    }
+    try cli.out.print("depth {d}", .{depth});
+    if (nt > 1) try cli.out.print(", {d} tokens", .{nt});
+    try cli.out.print(", K {s} V {s}, window {d}: max |{s}| = {e:.2} (max |out| {d:.3})", .{
+        @tagName(kv.k), @tagName(kv.v), window, if (nt == 1) "mma - split" else "chain - mma", err, mag,
+    });
+    if (nt > 1) {
+        try cli.out.writeAll(", per token");
+        for (per_token) |value| try cli.out.print(" {e:.1}", .{value});
+    }
+    try cli.out.writeByte('\n');
+    const bytes = (if (window == 0) depth else @min(depth, window)) * 8 * (kv.k.headBytes() + kv.v.headBytes());
+    for (kernels, timings) |kernel, us| {
+        try cli.out.print("  {s: <15} {d: >8.1} us", .{ @tagName(kernel), us });
+        if (nt == 1) try cli.out.print("  {d: >6.0} GB/s", .{number(bytes) / us / 1e3});
+        try cli.out.writeByte('\n');
+    }
 }

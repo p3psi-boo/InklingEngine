@@ -7,6 +7,8 @@ const engine = @import("engine.zig");
 const weights = @import("weights.zig");
 const dflash2 = @import("dflash2.zig");
 const profile = @import("profile.zig");
+const dspark = @import("dspark.zig");
+const offload = @import("offload.zig");
 
 const Engine = engine.Engine;
 const Buffers = engine.Buffers;
@@ -131,15 +133,51 @@ pub const LogitsCallback = struct {
     call: *const fn (*anyopaque, usize, []const f32) anyerror!void,
 };
 
+pub const HIST_ROWS = dspark.MAX_DRAFT + 1;
+
+pub const Chunk = struct {
+    tree: ?*const dflash2.Draft = null,
+    feat: u64 = 0,
+    taps: [3]usize = dflash2.taps,
+    hist: u64 = 0,
+    rt: u64 = 0,
+    pos: usize = 0,
+    images: []const engine.ImagePlacement = &.{},
+};
+
 pub fn run(self: *Engine, tokens: []const u32, pos: usize, out: ?LogitsCallback, prof: anytype) !void {
+    try runPrompt(self, tokens, pos, &.{}, false, out, prof);
+}
+
+pub fn runPrompt(self: *Engine, tokens: []const u32, pos: usize, images: []const engine.ImagePlacement, draft: bool, out: ?LogitsCallback, prof: anytype) !void {
+    errdefer if (self.cpu != null) self.gpu.copy_stream.?.sync() catch {};
     var start: usize = 0;
     while (start < tokens.len) {
         const end = @min(start + PREFILL_CHUNK, tokens.len);
-        try self.write(self.pre.tokens.ptr(), std.mem.sliceAsBytes(tokens[start..end]));
-        try self.write(self.pre.step.ptr(), std.mem.asBytes(&[4]u32{ 0, u(pos + start), 0, 0 }));
-        try enqueueChunk(self, end - start, prof, false);
-        if (self.draft) |*df| try df.inject(self, end - start, PREFILL_CHUNK, 0);
-        if (out) |cb| try chunkLogits(self, end - start, pos + start, cb);
+        const rows = end - start;
+        const at = pos + start;
+        if (images.len == 0) {
+            try self.write(self.pre.tokens.ptr(), std.mem.sliceAsBytes(tokens[start..end]));
+        } else {
+            var ids: [PREFILL_CHUNK]u32 = undefined;
+            for (ids[0..rows], tokens[start..end]) |*id, token| id.* = if (token >= engine.EMBED_TOKEN_BASE) 0 else token;
+            try self.write(self.pre.tokens.ptr(), std.mem.sliceAsBytes(ids[0..rows]));
+        }
+        try self.write(self.pre.step.ptr(), std.mem.asBytes(&[4]u32{ 0, u(at), 0, 0 }));
+        var chunk: Chunk = .{ .images = images, .pos = at };
+        if (draft) {
+            if (self.draft) |*df| chunk.feat = df.feat;
+            if (self.ds) |*ds| {
+                chunk.feat = ds.model.feat.ptr();
+                chunk.taps = ds.model.taps[0..3].*;
+            }
+        }
+        try enqueueChunk(self, rows, prof, chunk);
+        if (draft) {
+            if (self.draft) |*df| try df.inject(self, rows, PREFILL_CHUNK, 0);
+            if (self.ds) |*ds| try ds.model.dspInject(self, rows, PREFILL_CHUNK);
+        }
+        if (out) |cb| try chunkLogits(self, rows, at, cb);
         start = end;
     }
 }
@@ -308,30 +346,102 @@ fn controls(self: *const Engine, lp: weights.LoopW, ctrls: []const engine.Contro
     }
 }
 
-fn convState(self: *const Engine, x: u64, state: u64, ch: usize, t: usize) !void {
+pub fn historyOffset(slot: usize, site: usize, d: usize, kvw: usize) usize {
+    const offsets = [4]usize{ 0, kvw, 2 * kvw, 2 * kvw + d };
+    return (slot * (2 * kvw + 2 * d) + offsets[site]) * HIST_ROWS * F32;
+}
+
+fn convState(self: *const Engine, x: u64, state: u64, ch: usize, t: usize, rt: u64, cs: usize, staged: u64) !void {
+    if (rt != 0) return self.gpu.launch2D(.ink_conv_state_m, .{ ceil(ch, 256), u(t) }, 256, &.{ p(x), p(rt), p(state), i(cs), i(ch) });
+    if (staged != 0) {
+        if (staged != x) try self.gpu.copyD2D(staged, x, t * ch * F32);
+        return;
+    }
     try self.gpu.launch(.ink_conv_state_b, ceil(ch, 256), 256, &.{ p(x), i(t), p(state), i(ch) });
 }
 
-fn convRes(self: *const Engine, xin: u64, w: u64, state: u64, x: u64, accumulate: bool, t: usize, parent: u64, staged: u64) !void {
+fn convRes(self: *const Engine, xin: u64, w: u64, state: u64, x: u64, accumulate: bool, t: usize, parent: u64, rt: u64, cs: usize, staged: u64) !void {
     const d = self.cfg.n_embd;
-    const grid = .{ ceil(d, 256), u(t) };
     const args = [_]cuda.Arg{ p(xin), p(w), p(state), p(x), i(accumulate), i(d) };
     if (parent != 0) {
         try self.gpu.launch2D(.ink_conv_res_tree, .{ ceil(d, 128), u(t) }, 128, &(args ++ [1]cuda.Arg{p(parent)}));
         if (staged != 0 and staged != xin) try self.gpu.copyD2D(staged, xin, t * d * F32);
     } else {
-        try self.gpu.launch2D(.ink_conv_res_b, grid, 256, &(args ++ [2]cuda.Arg{ p(0), i(0) }));
-        try convState(self, xin, state, d, t);
+        try self.gpu.launch2D(.ink_conv_res_b, .{ ceil(d, 256), u(t) }, 256, &(args ++ [2]cuda.Arg{ p(rt), i(cs) }));
+        try convState(self, xin, state, d, t, rt, cs, staged);
     }
 }
 
-pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, verify: bool) !void {
+fn groupedExperts(self: *const Engine, gu: cuda.Kernel, dn: cuda.Kernel, gate_up: cuda.Arg, down: cuda.Arg, tiles: u32) !void {
+    const cfg = &self.cfg;
+    const b = &self.pre;
+    const fq = b.fq.at(0);
+    const hq, const hd = b.hq.at(0);
+    try self.gpu.launch2D(gu, .{ u(cfg.n_ff_exp / 32), tiles }, 128, &.{
+        gate_up, p(fq[0]), p(fq[1]), p(b.alist.ptr()), p(b.tiles.ptr()), p(b.ntiles.ptr()), p(hq), p(hd), f(cfg.situ_beta), f(cfg.situ_linear_beta),
+    });
+    try self.gpu.launch2D(dn, .{ u(cfg.n_embd / 64), tiles }, 128, &.{ down, p(hq), p(hd), p(b.tiles.ptr()), p(b.ntiles.ptr()), p(b.ya.ptr()) });
+}
+
+fn streamExperts(self: *const Engine, cpu: *const engine.CpuOffload, layer: @import("cpu_moe.zig").CpuLayer, lw: weights.LayerW, tiles: u32) !void {
+    const g = self.gpu;
+    const copy = g.copy_stream.?;
+    const gq, const gs = layer.gate_up.rowBytes();
+    const dq, const ds = layer.down.rowBytes();
+    const per = [4]usize{ gq * layer.gate_up.rows, gs * layer.gate_up.rows, dq * layer.down.rows, ds * layer.down.rows };
+    const src = [4][]const u8{ layer.gate_up.qs, layer.gate_up.sc, layer.down.qs, layer.down.sc };
+    const group = offload.STREAM_GROUP;
+    const offset = [4]usize{ 0, group * per[0], group * (per[0] + per[1]), group * (per[0] + per[1] + per[2]) };
+    if (offset[3] + group * per[3] + weights.NATIVE_PAD > cpu.groups[0].bytes) return error.ExpertStreamBufferTooSmall;
+
+    try cpu.consumed[0].record(g.stream);
+    try cpu.consumed[0].waitOn(copy);
+    for (0..ceil(self.cfg.n_expert, group)) |j| {
+        const lane = j % 2;
+        if (j >= 2) try cpu.consumed[lane].waitOn(copy);
+        const first = j * group;
+        const end = @min(self.cfg.n_expert, first + group);
+        const base = cpu.groups[lane].ptr();
+        var shifted: [4]u64 = @splat(0);
+        for (per, src, offset, &shifted) |stride, bytes, dest, *ptr| {
+            if (stride == 0) continue;
+            try copy.copyH2D(base + dest, bytes[first * stride .. end * stride]);
+            ptr.* = (base + dest) -% (first * stride);
+        }
+        try cpu.ready[lane].record(copy);
+        try cpu.ready[lane].waitOn(g.stream);
+        const range = i(first | end << 16).I32;
+        try groupedExperts(self, .ink_moe_gate_up_g, .ink_moe_down_g, .{ .Exp = .{
+            .qs = shifted[0],
+            .sc = shifted[1],
+            .scale = lw.gate_up.scale,
+            .fmt = lw.gate_up.fmt.code(),
+            .erange = range,
+        } }, .{ .Exp = .{
+            .qs = shifted[2],
+            .sc = shifted[3],
+            .scale = lw.down.scale,
+            .fmt = lw.down.fmt.code(),
+            .erange = range,
+        } }, tiles);
+        try cpu.consumed[lane].record(g.stream);
+    }
+}
+
+pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, opts: Chunk) !void {
+    if (self.w.lora_adapter) |*adapter| return enqueueChunkImpl(self, t, prof, opts, adapter);
+    return enqueueChunkImpl(self, t, prof, opts, null);
+}
+
+fn enqueueChunkImpl(self: *const Engine, t: usize, prof: anytype, opts: Chunk, adapter: anytype) !void {
     const b = &self.pre;
     const cfg = &self.cfg;
-    const df = if (self.draft) |*draft| draft else null;
-    const parent = if (verify) df.?.parent else 0;
-    const taps = if (df) |draft| if (verify) draft.tree_feat else draft.feat else 0;
+    const df = opts.tree;
+    const verify = df != null;
+    const parent = if (df) |draft| draft.parent else 0;
+    const taps = if (df) |draft| draft.tree_feat else opts.feat;
     const tap_stride = if (verify) t else PREFILL_CHUNK;
+    const cpu = if (self.cpu) |*c| c else null;
     const d = cfg.n_embd;
     const kvw = cfg.n_head_kv * cfg.head_dim;
     const qd = cfg.n_head * cfg.head_dim;
@@ -351,19 +461,32 @@ pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, verify: bool) 
     const pre_attn = self.env.get("INKLING_PRE_ATTN");
     const mode = pre_attn orelse "";
     if (!verify) try profile.mark(prof, .start);
-    try self.embed(if (verify) df.?.tokens else b.tokens.ptr(), x, t, true);
+    try self.embed(if (df) |draft| draft.tokens else b.tokens.ptr(), x, t, true);
+    for (opts.images) |item| {
+        const from = @max(item.pos, opts.pos);
+        const to = @min(item.pos + item.embed.n, opts.pos + t);
+        if (from < to) try self.write(x + (from - opts.pos) * d * F32, std.mem.sliceAsBytes(item.embed.data[(from - item.pos) * d .. (to - item.pos) * d]));
+    }
     try profile.mark(prof, .embed);
 
     var history: engine.BlockStates = .{};
     for (self.schedule, 0..) |pass, visit| {
         if (taps != 0) {
-            for (dflash2.taps, 0..) |tap, j| {
+            for (opts.taps, 0..) |tap, j| {
                 if (visit == tap) try self.gpu.copyD2D(taps + j * tap_stride * d * F32, x, slab_bytes);
             }
         }
         const stage = if (verify) df.?.staged[pass.slot] else null;
         const lw = self.w.layers[pass.phys];
-        const slot = self.slots[pass.slot];
+        const all = self.slot_bufs[pass.slot];
+        const slot = if (opts.rt == 0) self.slots[pass.slot] else all.stream(0, self.streams.len);
+        const cs = if (opts.rt == 0) 0 else slot.conv.bytes / F32;
+        const ks = if (opts.rt == 0) 0 else slot.k.bytes;
+        const vs = if (opts.rt == 0) 0 else slot.v.bytes;
+        var hist: [4]u64 = @splat(0);
+        if (opts.hist != 0) for (&hist, 0..) |*dst, site| {
+            dst.* = opts.hist + historyOffset(pass.slot, site, d, kvw);
+        };
         if (pass.phys == cfg.core_start) try history.enter(self.gpu, pass.pass, x, b.xp.ptr(), b.xprev.ptr(), slab_bytes, false);
         const conv_k = slot.conv.ptr();
         const conv_v = slot.conv.sliceOffset(3 * kvw * F32);
@@ -412,6 +535,11 @@ pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, verify: bool) 
         const lvraw = if (stage) |s| s.vn else vraw;
         var segs: [5]engine.Projection = undefined;
         try gemmImpl(self, self.qkvSegs(lw, b.nq.at(0), b.nq.at(ik * td), b.nq.at(iv * td), b.qrg.ptr(), lkraw, lvraw, &segs), d, t, verify);
+        if (@TypeOf(adapter) != @TypeOf(null)) try adapter.enqueueLora(self, pass.phys, &.{
+            .{ .target = .q, .x = b.nq.at(0), .y = b.qrg.ptr(), .ldy = qs },
+            .{ .target = .k, .x = b.nq.at(ik * td), .y = lkraw, .ldy = kvw },
+            .{ .target = .v, .x = b.nq.at(iv * td), .y = lvraw, .ldy = kvw },
+        }, d, t);
         const sink_rows = cfg.n_head + if (lw.is_swa) @as(usize, 0) else 2 * nkc;
         try self.gpu.launch2D(.ink_mv_bf16b, .{ ceil(sink_rows, 8), u(t) }, 256, &.{
             .{ .MvB = self.sinkSegs(lw, .{ n[0], n[ik], n[iv] }, b.sink.ptr()) }, i(ss),
@@ -424,20 +552,20 @@ pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, verify: bool) 
             p(conv_v),                               p(b.sink.sliceOffset(cfg.n_head * F32)), i(ss),                                          i(!lw.is_swa),  p(b.step.ptr()),
             p(if (stage) |s| s.k else slot.k.ptr()), p(if (stage) |s| s.v else slot.v.ptr()), i(if (verify) dflash2.stages else slot.kv_cap), i(!lw.is_swa),  f(cfg.qk_clip),
             f(cfg.rel_clip),                         f(cfg.log_scale_floor),                  f(cfg.log_scale_alpha),                         f(cfg.rms_eps), i(kb),
-            i(vb),                                   i(slot.kv_fmt),                          p(0),                                           p(0),           p(0),
-            i(0),
+            i(vb),                                   i(slot.kv_fmt),                          p(opts.rt),                                     p(ks),          p(vs),
+            i(cs),
         };
         if (stage != null) {
             try self.gpu.launch2D(.ink_attn_prep_tree, .{ 64, u(t) }, 128, &(prep_args ++ [2]cuda.Arg{ p(parent), p(df.?.depth) }));
         } else {
             try self.gpu.launch2D(.ink_attn_prep_b, .{ 64, u(t) }, 128, &prep_args);
-            try convState(self, kraw, conv_k, kvw, t);
-            try convState(self, vraw, conv_v, kvw, t);
+            try convState(self, kraw, conv_k, kvw, t, opts.rt, cs, hist[0]);
+            try convState(self, vraw, conv_v, kvw, t, opts.rt, cs, hist[1]);
         }
         try profile.mark(prof, .kv_write);
         const window = if (lw.is_swa) cfg.n_swa else 0;
-        const short = t <= 16 and !std.mem.eql(u8, mode, "prefill");
-        const split = std.mem.eql(u8, mode, "split");
+        const short = opts.rt != 0 or (t <= 16 and !std.mem.eql(u8, mode, "prefill"));
+        const split = opts.rt == 0 and std.mem.eql(u8, mode, "split");
         if (stage) |s| {
             const splits = if (lw.is_swa) @min(self.attn_splits, ceil(cfg.n_swa, 64)) else self.attn_splits;
             try self.gpu.launch2D(.ink_attn_tree, .{ u(cfg.n_head_kv), splits }, 128, &.{
@@ -459,10 +587,10 @@ pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, verify: bool) 
                 p(b.step.ptr()), i(slot.kv_cap),                        i(window),       i(cfg.rel_extent), p(b.part.ptr()),
                 p(b.cnt.ptr()),  i(qs),                                 i(ss),           i(slot.kv_fmt),
             };
-            if (short and t > 1 and pre_attn == null) {
+            if (opts.rt == 0 and short and t > 1 and pre_attn == null) {
                 try self.gpu.launch3D(.ink_attn_chain, .{ u(cfg.n_head_kv), splits, ceil(t, 5) }, 128, &(head ++ [_]cuda.Arg{i(t)}));
             } else {
-                try self.gpu.launch3D(if (split) .ink_attn_split else .ink_attn_mma, .{ u(cfg.n_head_kv), splits, u(t) }, 128, &(head ++ [_]cuda.Arg{ p(0), p(0), p(0) }));
+                try self.gpu.launch3D(if (split) .ink_attn_split else .ink_attn_mma, .{ u(cfg.n_head_kv), splits, u(t) }, 128, &(head ++ [_]cuda.Arg{ p(opts.rt), p(ks), p(vs) }));
             }
         } else {
             const gqa = self.gpu.prefill_gqa;
@@ -477,9 +605,10 @@ pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, verify: bool) 
         try profile.mark(prof, .attn_prefill);
         const lproj = if (stage) |s| s.an else proj;
         try gemmImpl(self, &.{.{ .w = lw.wo, .x = .{ oq, od }, .y = lproj, .n = d, .ldy = d }}, qd, t, verify);
+        if (@TypeOf(adapter) != @TypeOf(null)) try adapter.enqueueLora(self, pass.phys, &.{.{ .target = .o, .x = .{ oq, od }, .y = lproj, .ldy = d }}, qd, t);
         try profile.mark(prof, .o_proj_gemm);
         if (boundary) try history.blocks.append(inp_copy);
-        try convRes(self, lproj, lw.attn_post_conv, conv_attn, x, !boundary, t, parent, if (stage) |s| s.an else 0);
+        try convRes(self, lproj, lw.attn_post_conv, conv_attn, x, !boundary, t, parent, opts.rt, cs, if (stage) |s| s.an else hist[2]);
 
         try profile.mark(prof, .moe_combine_conv);
         states = history.blocks;
@@ -497,6 +626,7 @@ pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, verify: bool) 
         try profile.mark(prof, .mix_norm_qkv_gemm);
         const k = self.top_k;
         const na = t * k;
+        const host_layer = if (cpu) |c| c.moe.layers[pass.phys] else null;
         const ad = weights.ExpertFmt.adPair(lw.gate_up.fmt, lw.down.fmt);
         const fast_tree_ad = verify and ad and t <= 17 and !self.env.contains("INKLING_NO_TREE_MOE_FAST");
         const split_small: usize = blk: {
@@ -514,7 +644,7 @@ pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, verify: bool) 
         }
 
         const hq, const hd = b.hq.at(0);
-        if (k == 8 and lw.gate_up.fmt != .q3_3090 and !verify and t <= MOE_B_MAX and !self.env.contains("INKLING_NO_MOE_B")) {
+        if (k == 8 and lw.gate_up.fmt != .q3_3090 and !verify and opts.hist == 0 and host_layer == null and t <= MOE_B_MAX and !self.env.contains("INKLING_NO_MOE_B")) {
             try self.gpu.launch(.ink_topk_b, u(t), 32, &.{
                 p(b.rlog.ptr()), p(lw.probs_bias), p(b.sel.ptr()), p(b.wts.ptr()), i(cfg.n_expert), i(k), f(cfg.expert_weights_scale),
             });
@@ -524,7 +654,7 @@ pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, verify: bool) 
                     lw.gate_up.kernel(),                        lw.down.kernel(), p(fq[0]),       p(fq[1]),              p(b.sel.ptr()),   p(b.wts.ptr()),
                     i(t),                                       p(b.bh.ptr()),    p(b.bhq.ptr()), p(b.bhd.ptr()),        p(b.ya.ptr()),    p(lw.ffn_post_conv),
                     p(conv_ffn),                                p(x),             p(0),           p(self.act.bar.ptr()), f(cfg.situ_beta), f(cfg.situ_linear_beta),
-                    p(if (self.moe_b_tl) |tl| tl.ptr() else 0), p(0),             i(0),
+                    p(if (self.moe_b_tl) |tl| tl.ptr() else 0), p(opts.rt),       i(cs),
                 });
             } else {
                 const un = b.alist.ptr();
@@ -536,8 +666,8 @@ pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, verify: bool) 
                 try self.gpu.launch2D(dn, .{ u(d / 64), u(8 * t) }, 256, &.{ lw.down.kernel(), p(hq), p(hd), p(un), p(b.ya.ptr()) });
                 try self.gpu.launch(.ink_moe_sum_genb, u(d / 8), 256, &.{
                     lw.down.kernel(),    p(b.ya.ptr()), p(b.sel.ptr()), p(b.wts.ptr()), i(t),
-                    p(lw.ffn_post_conv), p(conv_ffn),   p(x),           p(0),           p(0),
-                    i(0),
+                    p(lw.ffn_post_conv), p(conv_ffn),   p(x),           p(0),           p(opts.rt),
+                    i(cs),
                 });
             }
             try profile.mark(prof, .moe_prefill_gemm);
@@ -558,7 +688,9 @@ pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, verify: bool) 
         try profile.mark(prof, .router_sort);
         const max_tiles = u(@min(na, na / 64 + cfg.n_expert));
         const q3 = lw.gate_up.fmt == .q3_3090;
-        if (q3) {
+        if (host_layer) |layer| {
+            try streamExperts(self, cpu.?, layer, lw, max_tiles);
+        } else if (q3) {
             const short_moe = t <= 32;
             const groups = if (short_moe) @min(max_tiles, 16) else max_tiles;
             try self.gpu.launch2D(if (short_moe) .ink_moe_gate_up_tree_q3_3090 else .ink_moe_gate_up_g_q3_3090, .{ ceil(cfg.n_ff_exp, 32), groups }, 128, &.{
@@ -606,18 +738,14 @@ pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, verify: bool) 
         } else {
             const gu: cuda.Kernel = if (verify) (if (ad) .ink_moe_gate_up_tree_ad else .ink_moe_gate_up_tree) else if (ad) .ink_moe_gate_up_g_ad else .ink_moe_gate_up_g;
             const dn: cuda.Kernel = if (verify) (if (ad) .ink_moe_down_tree_ad else .ink_moe_down_tree) else if (ad) .ink_moe_down_g_ad else .ink_moe_down_g;
-            try self.gpu.launch2D(gu, .{ u(cfg.n_ff_exp / 32), max_tiles }, 128, &.{
-                lw.gate_up.kernel(), p(fq[0]), p(fq[1]),         p(b.alist.ptr()),        p(b.tiles.ptr()), p(b.ntiles.ptr()),
-                p(hq),               p(hd),    f(cfg.situ_beta), f(cfg.situ_linear_beta),
-            });
-            try self.gpu.launch2D(dn, .{ u(d / 64), max_tiles }, 128, &.{ lw.down.kernel(), p(hq), p(hd), p(b.tiles.ptr()), p(b.ntiles.ptr()), p(b.ya.ptr()) });
+            try groupedExperts(self, gu, dn, lw.gate_up.kernel(), lw.down.kernel(), max_tiles);
         }
         try profile.mark(prof, .moe_prefill_gemm);
         const lys = if (stage) |s| s.fnorm else b.ysum.ptr();
         try self.gpu.launch2D(.ink_moe_combine, .{ ceil(d, 256), u(t) }, 256, &.{
             p(b.ya.ptr()), p(b.inv.ptr()), p(b.sel.ptr()), p(b.wts.ptr()), p(lw.down.scale), p(lys), i(d), i(k),
         });
-        try convRes(self, lys, lw.ffn_post_conv, conv_ffn, x, true, t, parent, if (stage) |s| s.fnorm else 0);
+        try convRes(self, lys, lw.ffn_post_conv, conv_ffn, x, true, t, parent, opts.rt, cs, if (stage) |s| s.fnorm else hist[3]);
         if (verify and df.?.options.probe and visit + 1 == 17) try df.?.probe(self, t);
         try profile.mark(prof, .moe_combine_conv);
     }
@@ -627,23 +755,34 @@ pub fn enqueueChunk(self: *const Engine, t: usize, prof: anytype, verify: bool) 
     try profile.mark(prof, .lm_head);
 }
 
+pub fn logitRows(self: *Engine) !u64 {
+    if (self.pre.logits == null) self.pre.logits = try self.bufs.floats(LOGIT_ROWS * self.cfg.n_vocab);
+    return self.pre.logits.?.ptr();
+}
+
+pub fn enqueueHead(self: *const Engine, logits_ptr: u64, first: usize, rows: usize) !void {
+    const nv = self.cfg.n_vocab;
+    const d = self.cfg.n_embd;
+    try gemmImpl(self, &.{.{ .w = self.w.output, .x = self.pre.fq.at(first * d), .y = logits_ptr, .n = nv, .ldy = nv }}, d, rows, false);
+}
+
 fn chunkLogits(self: *Engine, t: usize, pos: usize, out: LogitsCallback) !void {
-    const b = &self.pre;
     const nv = self.cfg.n_vocab;
     const nvu = self.cfg.n_vocab_unpadded;
     const cap = self.cfg.final_softcap;
-    if (b.logits == null) b.logits = try self.bufs.floats(LOGIT_ROWS * nv);
-    const lg = b.logits.?.ptr();
+    const lg = try logitRows(self);
     const allocator = self.gpu.allocator;
     var r0: usize = 0;
     while (r0 < t) : (r0 += LOGIT_ROWS) {
         const rows = @min(LOGIT_ROWS, t - r0);
-        try gemmImpl(self, &.{.{ .w = self.w.output, .x = b.fq.at(r0 * self.cfg.n_embd), .y = lg, .n = nv, .ldy = nv }}, self.cfg.n_embd, rows, false);
+        try enqueueHead(self, lg, r0, rows);
         const values = try self.gpu.readF32(lg, rows * nv);
         defer allocator.free(values);
         for (0..rows) |r| {
             const row = values[r * nv ..][0..nvu];
-            for (row) |*z| z.* = cap * (if (builtin.os.tag == .linux) tanhf(z.* / cap) else std.math.tanh(z.* / cap));
+            if (cap > 0) for (row) |*z| {
+                z.* = cap * (if (builtin.os.tag == .linux) tanhf(z.* / cap) else std.math.tanh(z.* / cap));
+            };
             try out.call(out.context, pos + r0 + r, row);
         }
     }
