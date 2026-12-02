@@ -1,158 +1,206 @@
 # InklingEngine
 
-**A fast, from-scratch inference engine for Inkling 2 Mini on NVIDIA GPUs.** A Rust host and hand-written CUDA
-kernels, nothing else. It runs the Unsloth and AtomicChat GGUFs directly, serves an OpenAI-compatible API with
-reasoning, tool calls and image input, and holds up to 1M tokens of context.
+InklingEngine 是面向 Inkling 2 Mini 模型的 NVIDIA GPU 推理引擎。本仓库基于上游 InklingEngine（原 Rust + CUDA 实现，保留于 `crates/` 目录作为参照实现），新增了 Zig 0.17.1 宿主实现（`build.zig`、`src/core/`、`src/cuda/`、`src/engine/`、`src/main.zig`）以及面向 NVIDIA RTX 3090（Ampere `sm_86`）的 CUDA 核函数目录（`kernels/`）。
 
-It is built for this one model, and that focus is why it is fast: the looped 48-pass schedule, the depth attention,
-the short convolutions and every expert format get their own fused, specialized kernels.
+> InklingEngine 为独立项目，与 Thinking Machines Lab 无隶属或背书关系。
 
-> InklingEngine is an independent project. It is not affiliated with or endorsed by Thinking Machines Lab.
+## 1. 项目定位与仓库结构
 
-![inkling serve answering a streaming chat request](docs/screenshot.png)
+### 目标模型架构
 
-## At a glance
+- **模型**：Inkling 2 Mini（GGUF 架构标识 `inkling2` / `inkling2_loop`）。
+- **网络拓扑**：24 个物理层，其中核心 12 层循环执行 3 遍，共 48 个逻辑计算步（pass）；前馈网络采用 128 选 8 MoE。
+- **注意力与位置编码**：40 个滑窗注意力层（FP16 KV Cache）与 8 个全注意力层（支持量化 KV Cache）；不使用 RoPE，采用学习式相对位置偏置（learned relative position bias）与 attention sink。
 
-RTX 3090 (24 GB), `Inkling-2-Mini-UD-Q4_K_XL.gguf`, Windows 11:
+### Zig 宿主实现特性
 
-| | llama.cpp (Unsloth b12588) | **InklingEngine** |
-|---|---|---|
-| Decode | 47–50 tok/s | **128 tok/s** |
-| Prompt processing, 2k / 8k tokens | ~1,350 tok/s (512 tokens) | **4,390 / 4,180 tok/s** |
-| Context on one 24 GB card | 32k (~22 GB) | **262k** tokens (default KV), **376k** with `--kv q4`, 1M with CPU offload |
-| Decode at 128k / 256k tokens of context | | **96 / 76 tok/s** |
-| With the DFlash2 drafter (code) | | **172 tok/s** |
-| 4 parallel requests | | **252 tok/s** in total |
+Zig 实现（版本 `0.5.2`，最低要求 Zig `0.17.1`）不依赖外部 C/Rust 运行时库：
 
-On Linux the same card is faster still: the Windows driver adds overhead to every CUDA graph launch. Logits are
-checked against the reference llama.cpp for every supported file ([details](docs/PERFORMANCE.md)).
+- **CUDA 运行时加载**：通过动态加载 `libcuda.so.1`（CUDA Driver API）与 NVML 直接管理设备内存、流、事件与 CUDA Graph。
+- **GGUF 解析**：内置 GGUF v2/v3 `mmap` 解析器，支持张量元数据读取与零拷贝权重映射。
+- **分词与模板**：纯 Zig 实现 o200k BPE 分词器（在 579,263 段 Unicode 测试语料上与 Python `regex` 基准保持 0 差异）与聊天模板渲染器（与 Jinja oracle 保持 0 差异）。
+- **量化编解码**：完整实现 18 种 GGML 量化格式的标量解码与权重重排，数值输出与 Rust 参照实现逐比特一致。
 
-## Quick start
+### 目录结构
 
-**1. Get `inkling`.** Download the zip for Windows or Linux from the
-[latest release](https://github.com/ManyGlue0/InklingEngine/releases/latest) and unzip it. The only prerequisite is
-an NVIDIA driver; the zip holds one program with GPU code for every supported generation. (Or
-[build it from source](#build-from-source).)
+| 路径 | 说明 |
+|---|---|
+| `build.zig` / `build.zig.zon` | Zig 构建脚本与包清单 |
+| `src/core/` | GGUF 解析、配置加载、o200k 分词器、聊天模板与 `.npy` 读取 |
+| `src/cuda/` | CUDA Driver API 与 NVML 动态绑定封装 |
+| `src/engine/` | 量化编解码、权重加载与重排、Prefill/Decode 调度、DFlash2 投机解码、GPU 剖析与 `.ink3090` 打包 |
+| `src/main.zig` | CLI 入口与各子命令实现 |
+| `kernels/` | CUDA `.cu` / `.cuh` 核函数源码 |
+| `crates/` | 上游 Rust + CUDA 参照实现（含 `serve`、视觉、LoRA、多流与 CPU offload） |
+| `docs/` | 模型结构、服务端与性能说明文档 |
+| `tests/` / `tools/` | 测试语料、参考脚本与辅助工具 |
 
-**2. Get a model.** Pick a GGUF for your GPU (more files and measurements in [Choosing a file](#choosing-a-file)):
+## 2. 构建方式与环境依赖
 
-| your GPU | file | size |
-|---|---|---|
-| 24 GB | `Inkling-2-Mini-UD-Q4_K_XL.gguf` from [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | 16.4 GiB |
-| 16 GB | `Inkling-2-Mini-UD-Q3_K_XL.gguf` (same repository) | 12.7 GiB |
-| 12 GB | `Inkling-2-Mini-UD-IQ2_XXS.gguf` (same repository) | 7.9 GiB |
-| 8 GB | any of them: part of the experts run on the CPU automatically | |
+### 环境依赖
 
-For image input, also download `mmproj-F32.gguf` from the same repository.
+- **Zig**：`0.17.1`
+- **CUDA Toolkit**：`nvcc`（已验证 CUDA `13.0.88` + GCC `15.3.0`）
+- **NVIDIA 驱动**：Linux 环境需可动态加载 `libcuda.so.1`（建议支持 CUDA 12.8+）
 
-**3. Run it.** Open a terminal in the unzipped folder (`.\inkling.exe` on Windows, `./inkling` on Linux):
+### 常用构建命令
 
 ```sh
-# OpenAI-compatible server at http://127.0.0.1:8080/v1: point any OpenAI client or chat UI at it
-inkling serve Inkling-2-Mini-UD-Q4_K_XL.gguf --mmproj mmproj-F32.gguf
+# 针对指定计算能力（如 RTX 3090 sm_86）编译 fatbin 与 ReleaseFast 可执行文件
+zig build -Dcuda-archs=86 -Doptimize=ReleaseFast
 
-# a one-off generation in the terminal
-inkling generate Inkling-2-Mini-UD-Q4_K_XL.gguf "The three largest moons of Jupiter are" 64
+# 输出 ptxas 寄存器与 local memory spill 统计
+zig build -Dcuda-archs=86 -Doptimize=ReleaseFast -Dptxas-verbose=true
 
-# how fast is it on your GPU?
-inkling bench Inkling-2-Mini-UD-Q4_K_XL.gguf --fill 0,8k,32k
+# 复用已编译好的 CUDA fatbin
+zig build -Dfatbin=/path/to/inkling_kernels.fatbin -Doptimize=ReleaseFast
+
+# 无 GPU 宿主环境编译（嵌入空 fatbin）与离线核心单元测试
+zig build -Dno-cuda=true -Doptimize=ReleaseFast
+zig build test-core -Dno-cuda=true
 ```
 
-Then try `python tools/chat.py "Hello!"` (bundled in the zip). Running `inkling` with no arguments lists every
-command; the server's flags and API are in [docs/SERVER.md](docs/SERVER.md).
+构建产物默认输出至 `zig-out/bin/inkling`。`build.zig` 支持通过环境变量 `NVCC`（或 `CUDA_PATH`）与 `NVCC_CCBIN` 指定编译器路径。
 
-## Features
+### NixOS / Nix 构建示例
 
-- **OpenAI-compatible server:** `/v1/chat/completions` (streaming or not) and `/v1/completions`, with reasoning
-  (`reasoning_content`, `reasoning_effort`, a thinking budget), tool calls, structured output (`json_schema`), image
-  input, prompt caching, and API-key protection for non-local addresses. [Reference](docs/SERVER.md).
-- **Long context:** only 8 of the 48 passes keep a growing cache, stored at 6 bits by default (13 KiB per token,
-  near-lossless). `--kv q4|q5|q6|q8|f16` trades size for precision.
-  [KV formats](docs/PERFORMANCE.md#kv-cache).
-- **Speculative decoding:** `--draft` with the [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) or
-  DSpark drafter makes decoding up to 1.5× faster on code, with the same output distribution.
-  [Details](docs/PERFORMANCE.md#speculative-decoding).
-- **Parallel requests:** `--parallel N` decodes up to 8 requests in one batched pass; each stream's output is the
-  same as alone. `--parallel 4 --ctx 4M` gives four 1M-token streams on a big enough card.
-- **LoRA adapters:** `--lora` loads adapters in llama.cpp's GGUF format on top of any model file, such as Hugging
-  Face's [pi adapter](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted-GGUF), trained to make the model a
-  more efficient [pi](https://github.com/earendil-works/pi) coding agent. [Details](docs/PERFORMANCE.md#lora-adapters).
-- **Smaller GPUs:** when the model does not fit, the experts of some layers stay in system RAM and run on the CPU.
-  8 GB of VRAM is the practical minimum. [Offload numbers](docs/PERFORMANCE.md#smaller-gpus-cpu-offload).
-- **Every file format, natively:** NVFP4, MXFP4, Q8_0, Q5_0/Q5_1, the K-quants, all IQ formats and Unsloth's Q2_0,
-  decoded by the engine's own kernels on the GPU and in the CPU path.
-
-## Choosing a file
-
-Every Unsloth UD file runs except UD-Q8_K_XL (it keeps BF16 experts), and so do the AtomicChat AD files
-([AtomicChat/Inkling-2-Mini-GGUF](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF)), uncensored builds included
-(all tested except AD-Q6_K).
-Quality is each publisher's own measurement; the speed is decode on the RTX 3090:
-
-| file | size | quality (KLD) | decode | | file | size | quality (KLD) | decode |
-|---|---|---|---|---|---|---|---|---|
-| UD-Q4_K_XL | 16.4 GiB | 0.0107 | 128 tok/s | | AD-Q5_K | 17.8 GiB | 0.0052 | 123 tok/s |
-| UD-Q4_K_M | 15.5 GiB | 0.0108 | 128 tok/s | | AD-Q4_K | 15.4 GiB | 0.0080 | 132 tok/s |
-| UD-IQ4_XS | 14.7 GiB | 0.0109 | 131 tok/s | | AD-IQ4_XS | 14.0 GiB | 0.0101 | 141 tok/s |
-| UD-Q3_K_XL | 12.7 GiB | 0.0174 | 139 tok/s | | AD-IQ3_S | 12.4 GiB | 0.0205 | 138 tok/s |
-| UD-IQ3_XXS | 10.9 GiB | 0.0269 | 152 tok/s | | AD-IQ3_XXS | 11.7 GiB | 0.0271 | 147 tok/s |
-| UD-Q2_K_XL | 8.5 GiB | 0.0595 | 163 tok/s | | AD-IQ2_S | 10.8 GiB | 0.047 | 149 tok/s |
-| UD-IQ2_XXS | 7.9 GiB | 0.0726 | 165 tok/s | | AD-IQ2_XXS | 9.7 GiB | 0.084 | 155 tok/s |
-| UD-IQ1_M | 7.5 GiB | 0.0867 | 167 tok/s | | AD-IQ2_M | 8.1 GiB | 0.130 | 162 tok/s |
-| UD-IQ1_S | 7.2 GiB | 0.0911 | 168 tok/s | | AD-IQ1_M | 6.8 GiB | 0.236 | 164 tok/s |
-
-Unsloth measures quality against their largest file, AtomicChat against BF16, so the two columns are not directly
-comparable. UD-Q4_K_XL is the default choice; UD-Q4_K_M and UD-IQ4_XS are as good and a little smaller, UD-Q3_K_XL
-suits 16 GB cards, and the 1- and 2-bit files lose noticeably more but fit a 12 GB card entirely. AD-IQ2_XXS-Q2 and
-AD-IQ1_S run too. Every file's numbers, including the KL against llama.cpp, are in
-[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
-
-## Requirements
-
-- **GPU:** NVIDIA, compute capability 7.5 or newer (RTX 20xx through RTX 50xx). With the whole model on the GPU the
-  engine uses about 17.4 GiB at an 8k context, 18.8 GiB at 128k and 20.4 GiB at 256k (+0.7 GiB with `--mmproj`).
-- **Smaller GPUs:** enough free system RAM for the offloaded experts plus 2 GiB (with UD-Q4_K_XL on an 8 GB card,
-  about 15 GB). The engine checks free VRAM and RAM at startup and refuses, with a message, when they do not suffice.
-- **Driver:** a recent NVIDIA driver with CUDA 12.8+ support. Linux needs glibc 2.34+ (Ubuntu 22.04, Debian 12,
-  Fedora 35, RHEL 9 or newer); WSL2 works.
-
-Tested on an RTX 3090 under Windows 11 and Ubuntu 24.04 (WSL2). Smaller cards were simulated by capping the 3090's
-memory; the sm_75 path was checked by running its PTX on the 3090.
-
-## Build from source
-
-Install an NVIDIA driver, the [CUDA Toolkit 12.x](https://developer.nvidia.com/cuda-downloads) and
-[Rust](https://rustup.rs) 1.85+, then:
+在 NixOS 或纯 Nix 开发环境中，可通过 `NVCC_PREPEND_FLAGS` 与 `NVCC_CCBIN` 显式传入头文件与宿主机 GCC 路径：
 
 ```sh
-git clone https://github.com/ManyGlue0/InklingEngine.git
-cd InklingEngine
-cargo install --locked --path crates/inkling-cli     # puts `inkling` in ~/.cargo/bin
+nix shell nixpkgs#zig nixpkgs#cudaPackages.cuda_nvcc nixpkgs#cudaPackages.cuda_cudart nixpkgs#cudaPackages.cuda_crt nixpkgs#cudaPackages.cuda_cccl nixpkgs#gcc15 --command env \
+  NVCC_CCBIN="$(command -v g++)" \
+  NVCC_PREPEND_FLAGS="-I${CUDA_CRT_INC} -I${CUDA_CUDART_INC} -I${CUDA_CCCL_INC}" \
+  zig build -Dcuda-archs=86 -Doptimize=ReleaseFast
 ```
 
-This builds the kernels for the GPUs in your machine. For a portable binary, set
-`INKLING_CUDA_ARCHS=75,80,86,89,90,100,120` first. [CONTRIBUTING.md](CONTRIBUTING.md) covers development and the
-correctness checks.
+若使用独立 flake 或 `nix develop` 环境，将上述 `-I` 参数替换为对应 store 路径下的 `include` 目录即可。
 
-## Documentation
+## 3. CLI 子命令与核心参数
 
-- [docs/SERVER.md](docs/SERVER.md): server flags, API, security, environment variables.
-- [docs/PERFORMANCE.md](docs/PERFORMANCE.md): every file's speed and accuracy, KV formats, speculative decoding,
-  parallel requests, CPU offload, `bench`, and how the engine works.
-- [docs/MODEL.md](docs/MODEL.md): the forward pass the kernels implement.
-- [CONTRIBUTING.md](CONTRIBUTING.md): building, checking a change, reporting problems.
+全局选项位于子命令之前：
 
-## Credits
+```sh
+inkling [--top-k 4..8] [--kv K[:V] | --kv-k K --kv-v V] COMMAND ...
+```
 
-- **Inkling 2 Mini** by [Thinking Machines Lab](https://thinkingmachines.ai) (Apache-2.0).
-- **GGUF conversion and quantization** by [Unsloth](https://unsloth.ai), including the DSpark drafter conversion.
-- **AD quantizations** by [AtomicChat](https://huggingface.co/AtomicChat/Inkling-2-Mini-GGUF) (Apache-2.0).
-- **DFlash2 drafter** by [Inco AI](https://inco.ai/blog/dflash2/) (Apache-2.0).
-- **Reference implementation:** [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), Unsloth's Inkling 2 branch,
-  used as the numerical reference and for the model, preprocessing and format semantics. The only material taken
-  from it is the IQ codebook tables; its license notice is in [NOTICE](NOTICE).
-- **Chat template** (`tests/data/chat_template.jinja`, a test oracle) is the model's own (Apache-2.0).
+### 核心全局选项
 
-## License
+- `--kv <fmt>` / `--kv-k <fmt>` / `--kv-v <fmt>`：设置全注意力层 KV Cache 存储格式，可选 `q4`、`q5`、`q6`、`q8`、`f16`（默认 `q6`）。在 `bench` 子命令中 `--kv` 还支持逗号分隔列表（如 `--kv q4,q6,q8`）。也可通过环境变量 `INKLING_KV`、`INKLING_KV_K`、`INKLING_KV_V`、`INKLING_KV_LIST` 配置。
+- `--top-k <4..8>`：设置 MoE 路由激活专家数（默认 `8`）。设为小于 `8` 属于实验性路由裁剪，会引入输出精度损失。
 
-[MIT](LICENSE). Third-party notices are in [NOTICE](NOTICE).
+### 子命令列表
+
+以下子命令与选项均与 [src/main.zig](src/main.zig) 实际解析逻辑对应：
+
+| 子命令 | 用法与支持选项 | 说明 |
+|---|---|---|
+| `generate` | `inkling generate MODEL PROMPT_OR_FILE [MAX_NEW] [--temp T] [--seed N] [--ctx N] [--draft DIR] [--draft-n N] [--draft-tree W]` | 单流文本生成（`PROMPT_OR_FILE` 可为文本或 UTF-8 文件路径，默认最大生成 64 token、`--ctx 16384`） |
+| `bench` | `inkling bench MODEL [--ctx N] [--fill LIST] [--gen N] [--kv LIST] [--draft DIR] [--draft-n N] [--draft-tree W]` | 测试不同上下文深度（`--fill` 逗号分隔，如 `0,8k,32k,128k`）的 Prefill 与 Decode 吞吐 |
+| `spectest` | `inkling spectest MODEL DRAFT [--tree W] [--gen N] [--prompt TEXT] [--probe-cascade] [--profile-tree]` | 对比无草稿、链式与晶格树投机解码的匹配前缀、接受率与各阶段 GPU 耗时 |
+| `profile` | `inkling profile MODEL [--ctx N] [--fill LIST] [--steps 32]` | 基于 `cuEventElapsedTime` 输出 Prefill 与 Decode 逐阶段、逐核函数 GPU 耗时统计 |
+| `codectest` | `inkling codectest MODEL [OUT_DIR]` | 校验 CPU 标量反量化与 CUDA 核函数反量化数值误差，并导出供 `tools/codec_oracle.py` 对比的数据 |
+| `cachetest` | `inkling cachetest MODEL` | 验证前缀复用（extension / snapshot / repeat）与采样种子可复现性 |
+| `validate` | `inkling validate MODEL DUMP [--prefill]` | 对照 `.npy` 参考导出目录计算逐位置 KL 散度与 top-1 一致率 |
+| `tokenize` | `inkling tokenize MODEL FILE [--special]` | 对输入文件分词并执行往返解码一致性校验 |
+| `inspect` | `inkling inspect MODEL` | 输出 GGUF 元数据、模型配置、48 步调度序列、按量化类型统计的权重体积与理论带宽上限 |
+| `rendertest` | `inkling rendertest CASES` | 读取 JSON 测试集并输出聊天模板渲染结果 |
+| `vraminfo` | `inkling vraminfo` | 查询 CUDA 与 NVML 报告的显存总量与可用显存 |
+| `pack-3090` | `inkling pack-3090 INPUT.gguf OUTPUT.ink3090 [--profile=0\|1]` | 将 GGUF 打包为 `.ink3090` v1 离线格式（默认 `--profile=1`） |
+| `version` | `inkling version`（或 `-V` / `--version`） | 输出当前版本号 |
+
+### 投机解码参数说明
+
+- `--draft <dflash2_dir>`：加载 DFlash2 草稿模型目录（支持 `generate` 与 `bench`；`spectest` 中作为第二个位置参数传入）。
+- `--draft-tree <W>`：设置晶格树宽度 `W`（支持 `0..16`，`generate`/`bench` 默认为 `8`；设为 `0` 时切换回链式草稿模式）。
+- `--draft-n <N>`：设置链式模式下的草稿步长 `N`（支持 `1..7`，默认 `3`）。
+
+## 4. RTX 3090 (`sm_86`) 优化架构说明
+
+### 无损核心优化
+
+1. **AD-Q4_K 权重拆分与异步上传**：对 `Q4_K` 与 `Q5_0` 权重执行平面分离（scale 与 quant 分离为 SoA 布局），结合复用线程池与双缓冲锁页内存（pinned memory）异步 DMA 上传，缩短模型加载时间并提升访存合并度。
+2. **单 Graph 零主机同步 DFlash2 晶格树投机解码**：将草稿选择（`ink_df_select_tree`）、独立暂存 KV 的树注意力（`ink_attn_tree`）、沿父链回溯的树状短卷积与设备端验收提交（`ink_tree_verify_commit`）整合入单 CUDA Graph，消除解码环路内的主机同步开销。
+3. **树验证专项 `sm_86` 核函数**（以下核函数均经 `ptxas` 验证为 `0 B` local memory spill）：
+   - `ink_moe_gate_up_tree_ad_u`（63 regs）与 `ink_moe_down_tree_ad_u`（62 regs）：统一采用 `TM=8, PD=3` 三级预取 `dp4a` 微核。
+   - `ink_gemm_q8_m16n32`（75 regs）与 `ink_mv_q8q_b9`（96 regs）：面向树验证混合短批投影的量化矩阵乘法与向量乘法核函数。
+   - `ink_router_tree`（34 regs）与 `ink_topk_route_tree`（33 regs）：融合 MoE 路由打分与并行前缀和重排。
+   - `ink_attn_prefill`：利用 GQA 三头共享 KV 减少重复加载；同时消除了每轮 192 次暂存 D2D 拷贝，并在空分片顶层增加早退路径。
+4. **内置 GPU 剖析**：`inkling profile` 使用 `cuEventElapsedTime` 采集并汇总 Prefill 与 Decode 各个算子阶段及核函数的实际 GPU 耗时。
+
+### 实验性低比特离线格式（`.ink3090` v1）
+
+`pack-3090` 子命令可将源 GGUF 转换为单 Slab 布局的 `.ink3090` v1 文件：
+
+- `--profile=0`：无损预重排格式，保留源量化精度并消除运行时重排开销。
+- `--profile=1`：实验性低比特二次量化格式，将 `Wq`、`Wgate`、`Wo`、`W_out` 重量化为 `Q4_3090`，MoE 专家重量化为 `Q3_3090`（平均 `3.44 bpw`，整模型体积 `11.2 GB`；在 `--ctx 131072 --kv q6` 下总显存占用 `13.8 GiB`，较原 GGUF 减少 `4.5 GiB`）。
+
+**精度边界说明**：实测表明 `--profile=1` 的二次低比特量化以及 `--top-k < 8` 的路由裁剪均会引入事实准确度退化与复杂逻辑推理失误。需要高准确度或生产级输出的场景应使用原 GGUF 无损路径（或 `--profile=0`）并保持默认 `--top-k 8`。
+
+## 5. 实测性能与正确性基线
+
+以下全部实测数据均在同一测试条件下采集：
+
+- **测试环境**：Linux，NVIDIA RTX 3090 24 GiB，驱动 `595.112.07` / CUDA `13.0.88`
+- **模型与配置**：`Inkling-2-Mini-Uncensored-AD-Q4_K.gguf`，`--kv q6`，`--ctx 131072`
+
+### 无草稿性能对比（R0 Rust vs Zig 无损 vs 实验 `.ink3090` Profile 1）
+
+| 指标 | R0 Rust (GGUF) | Zig 无损 (GGUF) | Zig 实验 `.ink3090` P1 (`K=8`) | Zig 实验 `.ink3090` P1 (`K=4`) |
+|---|---|---|---|---|
+| 预热页缓存加载耗时 | 11.6 s | 4.1 s | 2.65 s | 2.65 s |
+| 0k Decode | 142.2 tok/s | 145.0 tok/s | 175.7 tok/s | 203.2 tok/s |
+| 128k Decode | 104.7 tok/s | 106.1 tok/s | 121.8 tok/s | 133.8 tok/s |
+| 8k Prefill | 3,612 tok/s | 4,536 tok/s | 4,988 tok/s | — |
+| 32k Prefill | 3,160 tok/s | 3,862 tok/s | 4,191 tok/s | — |
+| 128k Prefill | 2,114 tok/s | 2,421 tok/s | 2,552 tok/s | — |
+
+> 注：`.ink3090` Profile 1 在冷盘状态下的加载耗时约为 `22.6 s`（受限于约 `0.5 GB/s` 的磁盘读取吞吐）。
+
+### 无损 DFlash2 晶格树投机解码实测（原 GGUF `AD-Q4_K`，`K=8`）
+
+对比基线为同环境下 R0 无草稿与 Rust DFlash2（`176.9 tok/s`）：
+
+| 测试场景 | 生成长度 | 树宽 `W` | 实测吞吐 | 每轮耗时 / 加速比备注 |
+|---|---|---|---|---|
+| 红黑树 C 实现 | 256 tok | `W=6` | 278.3 tok/s | 17.69 ms/pass，256/256 token 完全匹配 |
+| 红黑树 C 实现 | 256 tok | `W=8` | 263.0 tok/s | 19.47 ms/pass，256/256 token 完全匹配 |
+| 红黑树 C 实现 | 256 tok | `W=12` | 252.5 tok/s | 21.57 ms/pass，256/256 token 完全匹配 |
+| 英文 CUDA 科普 | 256 tok | `W=6` | 191.6 tok/s | — |
+| 英文 CUDA 科普 | 256 tok | `W=8` | 189.9 tok/s | — |
+| 32k 长上下文 | 128 tok | `W=8` | 298.3 tok/s | 2.40×（vs R0 无草稿 124.4 tok/s） |
+| 128k 长上下文 | 128 tok | `W=8` | 234.8 tok/s | 2.24×（vs R0 无草稿 104.8 tok/s） |
+| 128k 长上下文 | 128 tok | `W=10` | 239.8 tok/s | 2.29×（vs R0 无草稿 104.8 tok/s） |
+
+> 注：中文散文生成受限于 DFlash2 草稿接受率（平均 2.1–2.3 tok/pass），实测吞吐约 `123–127 tok/s`，中文散文场景建议关闭 `--draft`。
+
+### 回归校验与 6 题能力验证
+
+- **算子与缓存回归**：`codectest` 6/6 张量误差 `0.000e0`；`cachetest` 3/3 全部通过；无草稿 `generate` 输出与 Rust 参照实现 `654/655` 字节一致。
+- **6 题能力评测**（涵盖 Python 区间合并、LRU 缓存、多步数学计算、三盒逻辑推理、CUDA 事实问答、严格 JSON Schema 输出）：
+  - Rust R0、Zig Tier 1 无损、Zig 无损 DFlash2 `W=8` 与 `W=12` 均取得 **6/6 通过**。
+  - 终版 `W=8` 在 6 题上的总生成耗时为 `10.34 s`，有效均值 `258.1 tok/s`；`W=12` 总生成耗时为 `11.34 s`，有效均值 `236.6 tok/s`。
+  - 实验性 `.ink3090` Profile 1 与 `K < 8` 配置在该评测中出现事实或逻辑推理失误（得分为 `4/6` 至 `5/6`）。
+
+## 6. 当前范围与限制
+
+### Zig 端已覆盖能力
+
+- 单流文本生成（`generate`）、上下文深度基准测试（`bench`）、投机解码评测（`spectest`）与 GPU 分阶段剖析（`profile`）。
+- DFlash2 链式与晶格树单 Graph 投机解码。
+- GGUF 解析、o200k 分词、聊天模板渲染、KV 量化、编解码与提示词缓存验证，以及 `.ink3090` 离线打包。
+
+### 保留于 Rust 参考实现（`crates/`）的功能
+
+以下功能当前尚未迁移至 Zig 宿主实现，仍保留于 `crates/` 目录下的 Rust 原版引擎中：
+
+- `serve`：OpenAI 兼容 HTTP/SSE 服务端与基于 `llguidance` 的结构化输出约束。
+- 视觉多模态输入（`--mmproj`）。
+- LoRA 适配器加载（`--lora`）。
+- 多流批处理并行（`--parallel`）。
+- 专家权重 CPU offload（低显存 GPU 混合推理）。
+
+## 上游来源与许可证
+
+- **上游项目**：基于 InklingEngine 原 Rust + CUDA 引擎（保留于 `crates/` 目录）。
+- **模型与资产**：Inkling 2 Mini（Thinking Machines Lab，Apache-2.0）、GGUF 转换与量化（Unsloth / AtomicChat，Apache-2.0）、DFlash2 草稿模型（Inco AI，Apache-2.0）、参照实现参考（`llama.cpp` Unsloth 分支，MIT）。
+- **许可证**：本仓库采用 [MIT License](LICENSE)，第三方声明见 [NOTICE](NOTICE)。

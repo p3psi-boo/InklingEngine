@@ -2,6 +2,10 @@
 /target-*/
 /dist/
 /reference/
+.zig-cache/
+zig-out/
+*.fatbin
+*.ink3090
 *.nsys-rep
 *.sqlite
 /logs/

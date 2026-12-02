@@ -1,0 +1,7 @@
+.{
+    .name = .inkling_engine,
+    .version = "0.5.2",
+    .fingerprint = 0xeba1ede79b5de56d,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "kernels", "tests/data/prompt_long.txt", "LICENSE", "NOTICE" },
+}
