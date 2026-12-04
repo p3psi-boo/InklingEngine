@@ -12,6 +12,7 @@ const dspark = @import("dspark.zig");
 const offload = @import("offload.zig");
 const cpu_moe = @import("cpu_moe.zig");
 const parallel = @import("parallel.zig");
+const ram_cache = @import("ram_cache.zig");
 
 const Allocator = std.mem.Allocator;
 const Env = std.process.Environ.Map;
@@ -122,6 +123,7 @@ pub const Steer = struct {
     ctx: ?*anyopaque = null,
     mask: ?*const fn (?*anyopaque, []u32) anyerror!bool = null,
     exact: ?*const fn (?*anyopaque) bool = null,
+    continuing: bool = false,
 };
 
 pub const TokenFn = *const fn (?*anyopaque, u32) anyerror!bool;
@@ -374,6 +376,22 @@ pub const StreamState = struct {
     tokens: std.ArrayList(u64) = .empty,
     snap_tokens: std.ArrayList(u64) = .empty,
     graphs: [std.enums.values(Tail).len]?cuda.Graph = @splat(null),
+    scope: u64 = 0,
+    requested_scope: u64 = 0,
+    has_images: bool = false,
+    prompt_draft: ram_cache.DraftKind = .none,
+    turn_draft: ram_cache.DraftKind = .none,
+    last_used: u64 = 0,
+    eager_prompt_saved_id: ?u64 = null,
+
+    pub fn invalidate(self: *StreamState) void {
+        self.tokens.clearRetainingCapacity();
+        self.snap_tokens.clearRetainingCapacity();
+        self.has_images = false;
+        self.prompt_draft = .none;
+        self.turn_draft = .none;
+        self.eager_prompt_saved_id = null;
+    }
 
     fn deinit(self: *StreamState, allocator: Allocator) void {
         for (&self.graphs) |*entry| if (entry.*) |*graph| graph.deinit();
@@ -489,6 +507,10 @@ pub const Engine = struct {
     vision_model: ?vision_mod.Vision = null,
     ds: ?DSparkRuntime = null,
     draft_ready: bool = false,
+    ram_cache: ?ram_cache.Pool = null,
+    cache_generation: u64 = 1,
+    last_cache_telemetry: ram_cache.Telemetry = .{},
+    stream_clock: u64 = 0,
     n_ctx: usize,
     bufs: Buffers,
     act: Act,
@@ -644,6 +666,7 @@ pub const Engine = struct {
         const allocator = self.gpu.allocator;
         self.gpu.sync() catch {};
         self.gpu.copy_stream.?.sync() catch {};
+        if (self.ram_cache) |*pool| pool.deinit();
         self.par.deinit();
         for (self.streams) |*stream| stream.deinit(allocator);
         if (self.draft) |*draft| draft.deinit();
@@ -828,10 +851,7 @@ pub const Engine = struct {
         if (model.config.n_out != self.cfg.n_embd) return error.VisionEmbeddingWidthMismatch;
         if (self.vision_model) |*old| old.deinit();
         self.vision_model = model;
-        for (self.streams) |*stream| {
-            stream.tokens.clearRetainingCapacity();
-            stream.snap_tokens.clearRetainingCapacity();
-        }
+        self.bumpCacheGeneration();
     }
 
     pub fn vision(self: *const Engine) ?*const vision_mod.Vision {
@@ -854,6 +874,15 @@ pub const Engine = struct {
     }
 
     pub fn reset(self: *Engine) !void {
+        self.last_cache_telemetry = .{};
+        defer if (self.ram_cache) |pool| {
+            self.last_cache_telemetry.pool_bytes = pool.bytes;
+        };
+        try self.evictStreamToRam();
+        try self.resetStream();
+    }
+
+    fn resetStream(self: *Engine) !void {
         self.invalidateStream();
         if (self.ds) |*ds| try ds.model.reset();
         for (self.slots) |slot| {
@@ -862,9 +891,7 @@ pub const Engine = struct {
     }
 
     pub fn invalidateStream(self: *Engine) void {
-        const state = &self.streams[self.stream];
-        state.tokens.clearRetainingCapacity();
-        state.snap_tokens.clearRetainingCapacity();
+        self.streams[self.stream].invalidate();
         self.par.seqs[self.stream] = null;
         self.draft_ready = false;
     }
@@ -1334,20 +1361,33 @@ pub const Engine = struct {
     }
 
     pub fn snapshot(self: *const Engine, save: bool) !void {
-        const bytes = self.slots[0].conv.bytes;
         for (self.slots, 0..) |slot, j| {
-            const snap = self.act.snap.sliceOffset((self.stream * self.slots.len + j) * bytes);
+            const snap = self.snapConv(j);
             const conv = slot.conv.ptr();
-            try self.gpu.copyD2D(if (save) snap else conv, if (save) conv else snap, bytes);
+            try self.gpu.copyD2D(if (save) snap else conv, if (save) conv else snap, slot.conv.bytes);
         }
+    }
+
+    pub fn snapConv(self: *const Engine, slot: usize) u64 {
+        return self.act.snap.sliceOffset((self.stream * self.slots.len + slot) * self.slots[slot].conv.bytes);
     }
 
     pub fn snapMargin(self: *const Engine) usize {
         var margin: usize = std.math.maxInt(usize);
-        for (self.slots) |slot| {
-            if (slot.kv_cap < self.n_ctx and slot.kv_cap > self.cfg.n_swa) margin = @min(margin, slot.kv_cap - self.cfg.n_swa -| @as(usize, if (self.ds != null) dspark.MAX_DRAFT else 0));
+        for (self.schedule) |pass| {
+            const cap = self.slots[pass.slot].kv_cap;
+            if (self.cfg.is_swa[pass.phys] and cap < self.n_ctx)
+                margin = @min(margin, cap -| self.cfg.n_swa -| @as(usize, if (self.ds != null) dspark.MAX_DRAFT else 0));
         }
         return margin;
+    }
+
+    pub fn effectiveSnapMargin(self: *const Engine, draft: ram_cache.DraftKind) usize {
+        return @min(self.snapMargin(), switch (draft) {
+            .none => std.math.maxInt(usize),
+            .dflash2 => self.draft.?.snapMargin(self.n_ctx),
+            .dspark => self.ds.?.model.dspSnapMargin(),
+        });
     }
 
     pub fn validatePrompt(self: *const Engine, tokens: []const u32, images: []const ImagePlacement) !void {
@@ -1388,52 +1428,191 @@ pub const Engine = struct {
         return true;
     }
 
-    pub fn reusablePrompt(self: *const Engine, slot_idx: usize, head: []const u32, images: []const ImagePlacement) usize {
+    pub fn enableRamCache(self: *Engine, budget_mib: usize) !void {
+        if (self.ram_cache != null) {
+            try self.gpu.sync();
+            if (self.gpu.copy_stream) |stream| try stream.sync();
+        }
+        const pool = try ram_cache.Pool.init(self.gpu, try std.math.mul(usize, budget_mib, 1 << 20), self.cache_generation);
+        if (self.ram_cache) |*old| old.deinit();
+        self.ram_cache = pool;
+        for (self.streams) |*state| state.eager_prompt_saved_id = null;
+    }
+
+    pub fn bumpCacheGeneration(self: *Engine) void {
+        self.cache_generation += 1;
+        if (self.ram_cache) |*pool| pool.clear(self.cache_generation);
+        for (self.streams, 0..) |*state, slot| {
+            state.invalidate();
+            self.par.seqs[slot] = null;
+        }
+        self.draft_ready = false;
+    }
+
+    pub fn setStreamScope(self: *Engine, slot_idx: usize, scope: u64) void {
+        self.streams[slot_idx].requested_scope = scope;
+    }
+
+    pub fn touchStream(self: *Engine, slot_idx: usize) void {
+        self.stream_clock += 1;
+        self.streams[slot_idx].last_used = self.stream_clock;
+    }
+
+    const GpuHit = struct { anchor: ram_cache.Anchor, len: usize };
+    const Reuse = struct {
+        slot: usize,
+        hit: union(enum) { none, gpu: GpuHit, ram: ram_cache.Hit } = .none,
+    };
+
+    fn gpuHit(self: *const Engine, slot_idx: usize, query: ram_cache.Query) ?GpuHit {
         const state = &self.streams[slot_idx];
-        if (prefixMatches(state.tokens.items, head, images)) return state.tokens.items.len;
-        if (state.tokens.items.len -| state.snap_tokens.items.len <= self.snapMargin() and
-            prefixMatches(state.snap_tokens.items, head, images)) return state.snap_tokens.items.len;
-        return 0;
+        if (state.scope != query.scope) return null;
+        if (ram_cache.compatible(state.turn_draft, query.draft) and prefixMatches(state.tokens.items, query.head, query.images)) {
+            return .{ .anchor = if (state.tokens.items.len == state.snap_tokens.items.len) .prompt else .turn, .len = state.tokens.items.len };
+        }
+        if (ram_cache.compatible(state.prompt_draft, query.draft) and
+            prefixMatches(state.snap_tokens.items, query.head, query.images) and
+            state.tokens.items.len -| state.snap_tokens.items.len <= self.effectiveSnapMargin(state.prompt_draft))
+            return .{ .anchor = .prompt, .len = state.snap_tokens.items.len };
+        return null;
+    }
+
+    pub fn planReuse(self: *const Engine, idle_slots: []const usize, query: ram_cache.Query) Reuse {
+        var victim = idle_slots[0];
+        var best: Reuse = .{ .slot = victim };
+        var longest: usize = 0;
+        for (idle_slots) |slot| {
+            const state = &self.streams[slot];
+            const old = &self.streams[victim];
+            if ((state.tokens.items.len == 0 and old.tokens.items.len != 0) or
+                ((state.tokens.items.len == 0) == (old.tokens.items.len == 0) and state.last_used < old.last_used))
+                victim = slot;
+            if (self.gpuHit(slot, query)) |hit| {
+                if (hit.len > longest or (hit.len == longest and state.last_used > self.streams[best.slot].last_used)) {
+                    best = .{ .slot = slot, .hit = .{ .gpu = hit } };
+                    longest = hit.len;
+                }
+            }
+        }
+        if (self.ram_cache) |*pool| {
+            if (pool.find(query)) |hit| {
+                if (hit.len > longest) return .{ .slot = victim, .hit = .{ .ram = hit } };
+            }
+        }
+        return if (longest != 0) best else .{ .slot = victim };
+    }
+
+    pub fn reusablePrompt(self: *const Engine, slot_idx: usize, head: []const u32, images: []const ImagePlacement) usize {
+        return if (self.gpuHit(slot_idx, .{ .head = head, .images = images, .draft = .none, .scope = self.streams[slot_idx].requested_scope })) |hit| hit.len else 0;
+    }
+
+    fn evictStreamToRam(self: *Engine) !void {
+        const pool = if (self.ram_cache) |*pool| pool else return;
+        const state = &self.streams[self.stream];
+        const prompt = state.snap_tokens.items;
+        const turn = state.tokens.items;
+        if (state.has_images or turn.len < prompt.len) return;
+        const telemetry = &self.last_cache_telemetry;
+        const id = state.eager_prompt_saved_id orelse pool.promptId(state.scope, prompt, state.prompt_draft) orelse
+            if (prompt.len >= ram_cache.MIN_PROMPT_TOKENS and turn.len - prompt.len <= self.effectiveSnapMargin(state.prompt_draft))
+                (try pool.savePrompt(self, state.scope, prompt, state.prompt_draft, telemetry)) orelse return
+            else
+                return;
+        if (try pool.saveTurn(self, id, turn, state.turn_draft, telemetry) == .unavailable)
+            _ = try pool.saveFresh(self, state.scope, turn, state.turn_draft, .turn, telemetry);
+    }
+
+    fn restoreRam(self: *Engine, hit: ram_cache.Hit, query: ram_cache.Query) !void {
+        const pool = &self.ram_cache.?;
+        const state = &self.streams[self.stream];
+        pool.pin(hit.entry_id);
+        defer pool.unpin(hit.entry_id);
+        const tokens = pool.tokens(hit);
+        if (state.scope != query.scope or !std.mem.eql(u64, state.tokens.items, tokens)) try self.evictStreamToRam();
+        try state.tokens.ensureTotalCapacity(self.gpu.allocator, hit.len);
+        try pool.restore(self, hit, query.draft, &self.last_cache_telemetry);
+        self.invalidateStream();
+        state.tokens.appendSliceAssumeCapacity(tokens);
+        state.scope = query.scope;
+        state.turn_draft = query.draft;
+        self.draft_ready = query.draft != .none;
     }
 
     pub fn preparePrompt(self: *Engine, prompt: []const u32) !usize {
         try self.checkInput(prompt, 0);
-        return self.preparePromptMm(prompt, &.{}, false);
+        return self.preparePromptMm(prompt, &.{}, .none, 0, false);
     }
 
-    pub fn preparePromptMm(self: *Engine, prompt: []const u32, images: []const ImagePlacement, draft: bool) !usize {
+    pub fn preparePromptMm(self: *Engine, prompt: []const u32, images: []const ImagePlacement, draft: ram_cache.DraftKind, max_new: usize, continuing: bool) !usize {
         const head = prompt[0 .. prompt.len - 1];
         const state = &self.streams[self.stream];
+        const query: ram_cache.Query = .{ .scope = state.requested_scope, .head = head, .images = images, .draft = draft };
+        self.last_cache_telemetry = .{};
         self.par.seqs[self.stream] = null;
+        defer if (self.ram_cache) |pool| {
+            self.last_cache_telemetry.pool_bytes = pool.bytes;
+        };
         errdefer {
             self.gpu.sync() catch {};
             self.invalidateStream();
         }
-        var start = if (!draft or self.draft_ready) self.reusablePrompt(self.stream, head, images) else 0;
-        if (start != 0 and start != state.tokens.items.len) {
-            const margin = if (self.ds) |*ds| ds.model.dspSnapMargin() else if (self.draft) |*df| df.snapMargin(self.n_ctx) else 0;
-            if (draft and state.tokens.items.len - start > margin) start = 0;
-        }
-        if (start == 0) {
-            try self.reset();
-        } else if (start != state.tokens.items.len) {
-            try self.snapshot(false);
-            if (draft) if (self.ds) |*ds| try ds.model.dspSnapshot(false);
-        }
+
+        const resident = if (continuing) self.gpuHit(self.stream, query) else null;
+        const keep_snapshot = resident != null;
+        const reuse: Reuse = if (resident) |hit| .{ .slot = self.stream, .hit = .{ .gpu = hit } } else self.planReuse(&.{self.stream}, query);
+        const start: usize = switch (reuse.hit) {
+            .none => start: {
+                try self.evictStreamToRam();
+                try self.resetStream();
+                break :start 0;
+            },
+            .gpu => |hit| start: {
+                self.last_cache_telemetry.source = .gpu;
+                self.last_cache_telemetry.anchor = hit.anchor;
+                if (hit.len != state.tokens.items.len) {
+                    if (!keep_snapshot) try self.evictStreamToRam();
+                    try self.snapshot(false);
+                    if (draft == .dspark) try self.ds.?.model.dspSnapshot(false);
+                } else if (!keep_snapshot and (head.len != state.snap_tokens.items.len or draft != state.prompt_draft)) {
+                    try self.evictStreamToRam();
+                }
+                break :start hit.len;
+            },
+            .ram => |hit| start: {
+                try self.restoreRam(hit, query);
+                self.last_cache_telemetry.source = .ram;
+                self.last_cache_telemetry.anchor = hit.anchor;
+                break :start hit.len;
+            },
+        };
+        self.last_cache_telemetry.cached_tokens = start;
 
         try state.tokens.ensureTotalCapacity(self.gpu.allocator, head.len);
-        try state.snap_tokens.ensureTotalCapacity(self.gpu.allocator, head.len);
-        try prefill.runPrompt(self, head[start..], start, images, draft, null, null);
-        try self.snapshot(true);
-        if (draft) if (self.ds) |*ds| try ds.model.dspSnapshot(true);
-        self.draft_ready = draft;
+        if (!keep_snapshot) try state.snap_tokens.ensureTotalCapacity(self.gpu.allocator, head.len);
+        try prefill.runPrompt(self, head[start..], start, images, draft != .none, null, null);
+        self.draft_ready = draft != .none;
+        state.scope = query.scope;
+        state.has_images = images.len != 0;
+        state.turn_draft = draft;
         state.tokens.clearRetainingCapacity();
         for (head) |id| state.tokens.appendAssumeCapacity(id);
         for (images) |item| for (0..item.embed.n) |j| {
             state.tokens.items[item.pos + j] = imageKey(item.embed, j);
         };
-        state.snap_tokens.clearRetainingCapacity();
-        state.snap_tokens.appendSliceAssumeCapacity(state.tokens.items);
+
+        if (!keep_snapshot) {
+            try self.snapshot(true);
+            if (draft == .dspark) try self.ds.?.model.dspSnapshot(true);
+            state.snap_tokens.clearRetainingCapacity();
+            state.snap_tokens.appendSliceAssumeCapacity(state.tokens.items);
+            state.prompt_draft = draft;
+            state.eager_prompt_saved_id = null;
+            if (self.ram_cache) |*pool| {
+                if (!state.has_images and head.len >= ram_cache.MIN_PROMPT_TOKENS and max_new +| 4 > self.effectiveSnapMargin(draft))
+                    state.eager_prompt_saved_id = try pool.savePrompt(self, state.scope, state.snap_tokens.items, draft, &self.last_cache_telemetry);
+            }
+        }
+        self.touchStream(self.stream);
         return start;
     }
 
@@ -1444,7 +1623,11 @@ pub const Engine = struct {
     }
 
     pub fn hasDraft(self: *const Engine) bool {
-        return self.draft != null or self.ds != null;
+        return self.draftKind() != .none;
+    }
+
+    pub fn draftKind(self: *const Engine) ram_cache.DraftKind {
+        return if (self.ds != null) .dspark else if (self.draft != null) .dflash2 else .none;
     }
 
     pub fn attachDraft(self: *Engine, path: []const u8) !void {
@@ -1464,7 +1647,8 @@ pub const Engine = struct {
             self.ds = null;
             self.draft = draft;
         }
-        try self.reset();
+        self.bumpCacheGeneration();
+        try self.resetStream();
     }
 
     pub fn setDraft(self: *Engine, dir: []const u8, options: dflash2.Options) !void {
@@ -1483,8 +1667,9 @@ pub const Engine = struct {
             if (self.ds) |*old| old.deinit();
             self.ds = null;
             self.draft = draft;
-            try self.reset();
         }
+        self.bumpCacheGeneration();
+        try self.resetStream();
     }
 
     pub fn setDraftWidth(self: *Engine, width: usize) !void {
@@ -1709,7 +1894,10 @@ pub const Engine = struct {
 
         self.draft_stats = null;
         const a = &self.act;
-        const use_draft = self.hasDraft() and images.len == 0 and steer.mask == null and steer.exact == null and prompt.len >= 2;
+        const draft = if (images.len == 0 and steer.mask == null and steer.exact == null and prompt.len >= 2)
+            self.draftKind()
+        else
+            .none;
         try self.write(a.mask_on.ptr(), std.mem.asBytes(&@as(u32, 0)));
         try self.write(a.sparams.ptr(), std.mem.asBytes(sampling));
         try self.seedRing(a.pen_ring.ptr(), prompt, sampling);
@@ -1721,12 +1909,13 @@ pub const Engine = struct {
             try self.write(a.prompt.ptr(), std.mem.sliceAsBytes(prompt));
             try self.write(a.step.ptr(), std.mem.asBytes(&[4]u32{ prompt[0], 0, 0, 0 }));
             for (1..n) |_| try self.launchGraph(.prefill);
+            self.streams[self.stream].scope = self.streams[self.stream].requested_scope;
             break :cached 0;
-        } else try self.preparePromptMm(prompt, images, use_draft);
+        } else try self.preparePromptMm(prompt, images, draft, max_new, steer.continuing);
 
         const cache = &self.streams[self.stream].tokens;
         try cache.ensureTotalCapacity(allocator, n + max_new - 1);
-        const read = if (use_draft)
+        const read = if (draft != .none)
             if (self.ds != null) try self.generateDSpark(prompt, out, sampling, callback) else try self.generateDraft(prompt, out, callback)
         else single: {
             if (no_prefill) for (prompt[0 .. n - 1]) |id| {
@@ -1735,6 +1924,7 @@ pub const Engine = struct {
             break :single try self.generateSingle(prompt, out, steer, callback);
         };
         try self.checkCpu();
+        self.touchStream(self.stream);
         return .{ if (read == max_new) out else try allocator.realloc(out, read), reused };
     }
 
@@ -1818,3 +2008,25 @@ pub const Engine = struct {
     pub const prefillLogits = prefill.logits;
     pub const prefillEach = prefill.each;
 };
+
+test "GPU reuse planning respects idle LRU, scope and draft readiness" {
+    var long = [_]u64{ 1, 2, 3 };
+    var short = [_]u64{ 1, 2 };
+    var streams = [_]StreamState{
+        .{ .tokens = std.ArrayList(u64).fromOwnedSlice(&long), .scope = 3, .last_used = 2 },
+        .{ .tokens = std.ArrayList(u64).fromOwnedSlice(&short), .scope = 3, .turn_draft = .dflash2, .last_used = 1 },
+        .{ .last_used = 3 },
+    };
+    var e: Engine = undefined;
+    e.streams = &streams;
+    e.ram_cache = null;
+    var query: ram_cache.Query = .{ .scope = 3, .head = &.{ 1, 2, 3, 4 }, .images = &.{}, .draft = .none };
+    try std.testing.expectEqual(@as(usize, 0), e.planReuse(&.{ 0, 1, 2 }, query).slot);
+    query.draft = .dflash2;
+    try std.testing.expectEqual(@as(usize, 1), e.planReuse(&.{ 0, 1, 2 }, query).slot);
+    query.scope = 4;
+    try std.testing.expectEqual(@as(usize, 2), e.planReuse(&.{ 0, 1, 2 }, query).slot);
+    const lru = e.planReuse(&.{ 0, 1 }, query);
+    try std.testing.expectEqual(@as(usize, 1), lru.slot);
+    try std.testing.expect(lru.hit == .none);
+}

@@ -506,6 +506,12 @@ pub const Stream = struct {
         try self.gpu.cuda.call(.cuMemcpyHtoDAsync_v2, .{ dst, data.ptr, data.len, self.handle });
     }
 
+    pub fn copyD2H(self: Stream, dst: []u8, src: u64) !void {
+        if (dst.len == 0) return;
+        try self.gpu.bind();
+        try self.gpu.cuda.call(.cuMemcpyDtoHAsync_v2, .{ dst.ptr, src, dst.len, self.handle });
+    }
+
     pub fn copyD2D(self: Stream, dst: u64, src: u64, bytes: usize) !void {
         if (bytes == 0) return;
         try self.gpu.bind();

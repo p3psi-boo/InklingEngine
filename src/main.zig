@@ -158,7 +158,7 @@ const Cli = struct {
         if (eql(u8, cmd, "spectest") and argv.len >= 3) return specTest(self, model, argv[2], argv[3..], kv);
         if (eql(u8, cmd, "bench")) return bench(self, model, argv[2..], kv, list);
         if (eql(u8, cmd, "profile")) return profile(self, model, argv[2..], kv);
-        if (eql(u8, cmd, "cachetest")) return cacheTest(self, model, kv);
+        if (eql(u8, cmd, "cachetest")) return cacheTest(self, model, kv, argv[2..]);
         if (eql(u8, cmd, "validate") and argv.len >= 3) return validate(self, model, argv[2], hasFlag(argv[3..], "--prefill"), kv);
         return self.usage();
     }
@@ -171,12 +171,12 @@ const Cli = struct {
                 "  serve MODEL [--mmproj PATH] [--ctx 131072] [--host 127.0.0.1] [--port 8080]\n" ++
                 "    [--api-key K] [--model-id ID] [--insecure-no-auth] [--cors] [--silent]\n" ++
                 "    [--reasoning-budget N] [--no-loop-guard] [--temp 0.8] [--top-p 0.95] [--top-k 40]\n" ++
-                "    [--min-p 0.05] [--repeat-penalty 1.0] [--repeat-last-n 64]\n" ++
+                "    [--min-p 0.05] [--repeat-penalty 1.0] [--repeat-last-n 64] [--prompt-cache-ram-mib N]\n" ++
                 "  smoke | attnbench DEPTH [q6] [200] | partest MODEL [128] | visiontest MODEL MMPROJ [400]\n" ++
                 "  cpumoetest MODEL | chaintest MODEL | kvstudy MODEL [32768] | gemmtest MODEL | specbench MODEL [4096]\n" ++
                 "  pack-3090 INPUT.gguf OUTPUT.ink3090 [--profile=0|1]\n" ++
                 "  version | vraminfo | inspect MODEL | tokenize MODEL FILE [--special]\n" ++
-                "  rendertest CASES | codectest MODEL [OUT_DIR] | cachetest MODEL\n" ++
+                "  rendertest CASES | codectest MODEL [OUT_DIR] | cachetest MODEL [--ram-mib N]\n" ++
                 "  generate MODEL PROMPT_OR_FILE [MAX_NEW] [--temp T] [--seed N] [--ctx N] [--draft DIR]\n" ++
                 "  bench MODEL [--ctx N] [--fill LIST] [--gen N] [--kv LIST] [--draft DIR]\n" ++
                 std.fmt.comptimePrint("  --draft-n N defaults to {d}; --draft-tree W defaults to {d} (0: chain)\n", .{ (ink.DraftOptions{}).chain, (ink.DraftOptions{}).tree }) ++
@@ -829,8 +829,16 @@ fn profile(cli: Cli, model: []const u8, args: []const []const u8, kv: KvPair) !v
     }
 }
 
-fn cacheTest(cli: Cli, model: []const u8, kv: KvPair) !void {
-    var eng = try cli.load(model, 8192, kv);
+fn cacheTest(cli: Cli, model: []const u8, kv: KvPair, args: []const []const u8) !void {
+    var ram_mib: ?usize = null;
+    var it: Args = .{ .items = args };
+    while (it.next()) |arg| {
+        const flag = Flag.parse(arg);
+        if (!eql(u8, flag.name, "--ram-mib")) return error.UnknownCacheTestOption;
+        ram_mib = try std.fmt.parseInt(usize, try flag.take(&it), 10);
+        if (ram_mib.? == 0) return error.RamCacheBudgetTooSmall;
+    }
+    var eng = try cli.load(model, if (ram_mib != null) 16384 else 8192, kv);
     defer eng.deinit();
     var tok = try cli.tokenizer(model);
     defer tok.deinit();
@@ -881,6 +889,82 @@ fn cacheTest(cli: Cli, model: []const u8, kv: KvPair) !void {
         try cli.out.print("  {s}: {s}\n", .{ label, text });
     }
     if (!success or !repeatable) return error.PromptCacheMismatch;
+    if (ram_mib) |budget| {
+        try cli.loadDraft(&eng);
+        try eng.enableRamCache(budget);
+        try ramCacheTest(cli, &eng, &tok);
+    }
+}
+
+fn checkRamRestore(eng: *Engine, prompt: []const u32, anchor: ink.ram_cache.Anchor) !void {
+    const draft = eng.draftKind();
+    const pool = &eng.ram_cache.?;
+    const head = prompt[0 .. prompt.len - 1];
+    const hit = pool.find(.{ .scope = 1, .head = head, .images = &.{}, .draft = draft }) orelse return error.RamCacheMiss;
+    if (hit.anchor != anchor or hit.len != head.len) return error.RamCacheAnchorMismatch;
+    const reused = try eng.preparePromptMm(prompt, &.{}, draft, 0, false);
+    if (reused != hit.len or eng.last_cache_telemetry.source != .ram or eng.last_cache_telemetry.anchor != anchor)
+        return error.RamCacheRestoreMismatch;
+    try pool.verifyLive(eng, hit, draft);
+}
+
+fn ramCacheTest(cli: Cli, eng: *Engine, tok: *const core.Tokenizer) !void {
+    const a = cli.a;
+    const greedy = Sampling.greedy();
+    const corpus = try tok.encode(a, @embedFile("bench_corpus"), false);
+    defer a.free(corpus);
+    if (corpus.len == 0) return error.EmptyBenchmarkCorpus;
+    const draft = eng.draftKind();
+    const long_gen = @max(2049, eng.effectiveSnapMargin(draft) +| 1);
+    const long = try a.alloc(u32, 13395);
+    defer a.free(long);
+    if (long.len +| long_gen > eng.n_ctx) return error.RamCacheTestNeedsSlidingWindow;
+    for (long, 0..) |*id, j| id.* = corpus[j % corpus.len];
+    const short = long[0..1100];
+    const other = try a.dupe(u32, short);
+    defer a.free(other);
+    other[0] = (other[0] + 1) % @as(u32, @intCast(eng.cfg.n_vocab_unpadded));
+
+    eng.setStreamScope(0, 1);
+    const generated = try eng.generate(short, 24, &greedy, null);
+    defer a.free(generated);
+    const turn = try std.mem.concat(a, u32, &.{ short, generated });
+    defer a.free(turn);
+    _ = try eng.preparePromptMm(other, &.{}, draft, 0, false);
+    try checkRamRestore(eng, turn, .turn);
+    const restored = try eng.generate(turn, 24, &greedy, null);
+    defer a.free(restored);
+    eng.setStreamScope(0, 2);
+    const repeated = try eng.generate(short, 24, &greedy, null);
+    defer a.free(repeated);
+    if (eng.last_cache_telemetry.source != .none or !eql(u32, generated, repeated)) return error.RamCacheScopeMismatch;
+    const expected = try eng.generate(turn, 24, &greedy, null);
+    defer a.free(expected);
+    if (!eql(u32, expected, restored)) return error.PromptCacheMismatch;
+    try cli.out.print("RAM {s}: A -> B -> A turn bytes and greedy tokens match; scope isolated\n", .{@tagName(draft)});
+
+    eng.bumpCacheGeneration();
+    eng.setStreamScope(0, 1);
+    long[long.len - 1] = tok.tokenId("<|content_thinking|>") orelse return error.MissingSpecialToken;
+    const thinking = try eng.generate(long, long_gen, &greedy, null);
+    defer a.free(thinking);
+    if (eng.streams[0].eager_prompt_saved_id == null or eng.last_cache_telemetry.save_bytes == 0)
+        return error.RamCacheEagerSaveMiss;
+    const long_turn = try std.mem.concat(a, u32, &.{ long, thinking });
+    defer a.free(long_turn);
+    _ = try eng.preparePromptMm(other, &.{}, draft, 0, false);
+    try checkRamRestore(eng, long_turn, .turn);
+
+    _ = try eng.preparePromptMm(other, &.{}, draft, 0, false);
+    long[long.len - 1] = tok.tokenId("<|content_text|>") orelse return error.MissingSpecialToken;
+    try checkRamRestore(eng, long, .prompt);
+    const stripped = try eng.generate(long, 24, &greedy, null);
+    defer a.free(stripped);
+    eng.setStreamScope(0, 2);
+    const fresh, const reused = try eng.generateEx(long, 24, &greedy, null);
+    defer a.free(fresh);
+    if (reused != 0 or !eql(u32, stripped, fresh)) return error.PromptCacheMismatch;
+    try cli.out.print("RAM {s}: after {d} generated tokens, turn and stripped-thinking prompt bytes and greedy tokens match\n", .{ @tagName(draft), thinking.len });
 }
 
 fn readNpy(cli: Cli, dir: []const u8, name: []const u8) !core.npy.Npy {
@@ -1201,6 +1285,7 @@ fn serve(cli: Cli, model: []const u8, args: []const []const u8, kv: KvPair) !voi
     };
     var context: usize = 131072;
     var mmproj: ?[]const u8 = null;
+    var ram_mib = cli.env.get("INKLING_PROMPT_CACHE_RAM_MIB") orelse "0";
     var it: Args = .{ .items = args };
     while (it.next()) |arg| {
         const flag = Flag.parse(arg);
@@ -1209,6 +1294,7 @@ fn serve(cli: Cli, model: []const u8, args: []const []const u8, kv: KvPair) !voi
             @"--port",
             @"--ctx",
             @"--mmproj",
+            @"--prompt-cache-ram-mib",
             @"--model-id",
             @"--api-key",
             @"--insecure-no-auth",
@@ -1228,6 +1314,7 @@ fn serve(cli: Cli, model: []const u8, args: []const []const u8, kv: KvPair) !voi
             .@"--port" => opts.port = try std.fmt.parseInt(u16, try flag.take(&it), 10),
             .@"--ctx" => context = try parseTokens(try flag.take(&it)),
             .@"--mmproj" => mmproj = try flag.take(&it),
+            .@"--prompt-cache-ram-mib" => ram_mib = try flag.take(&it),
             .@"--model-id" => opts.model_id = try flag.take(&it),
             .@"--api-key" => {
                 const key = try flag.take(&it);
@@ -1258,11 +1345,13 @@ fn serve(cli: Cli, model: []const u8, args: []const []const u8, kv: KvPair) !voi
         !(d.top_p > 0 and d.top_p <= 1) or !(d.min_p >= 0 and d.min_p <= 1) or
         d.top_k < 0 or !std.math.isFinite(d.repeat_penalty) or d.repeat_penalty <= 0 or
         d.repeat_last_n < 0 or d.repeat_last_n > 1024) return error.InvalidSamplingDefaults;
+    const ram_cache_mib = try std.fmt.parseInt(usize, ram_mib, 10);
     _ = try server.Auth.init(opts.host, opts.api_key, opts.insecure_no_auth);
     var eng = try cli.load(model, context, kv);
     defer eng.deinit();
     if (mmproj) |path| try eng.loadVision(path);
     try cli.loadDraft(&eng);
+    if (ram_cache_mib != 0) try eng.enableRamCache(ram_cache_mib);
     try server.serve(cli.a, cli.io, &eng, opts);
 }
 
@@ -1299,11 +1388,11 @@ fn parTest(cli: Cli, model: []const u8, kv: KvPair, n_gen: usize) !void {
     const alone = try a.alloc(u32, n * n_gen);
     const batch = try a.alloc(u32, n * n_gen);
     for (0..n) |s| {
-        _ = try eng.parBegin(s, prompts[s], &.{}, &params);
+        _ = try eng.parBegin(s, prompts[s], &.{}, &params, n_gen, false);
         for (alone[s * n_gen ..][0..n_gen]) |*id| try eng.parStep(rows[s..][0..1], @as(*[1]u32, id));
     }
     for (0..n) |s| {
-        const reused = try eng.parBegin(s, prompts[s], &.{}, &params);
+        const reused = try eng.parBegin(s, prompts[s], &.{}, &params, n_gen, false);
         if (reused + 1 != prompts[s].len) {
             try cli.err.print("stream {d}: expected {d} prompt tokens from cache, got {d}\n", .{ s, prompts[s].len - 1, reused });
             return error.IncompletePromptReuse;

@@ -54,7 +54,7 @@ pub fn selectStream(self: *Engine, slot_idx: usize) !void {
     self.stream = slot_idx;
 }
 
-pub fn begin(self: *Engine, slot_idx: usize, tokens: []const u32, images: []const engine.ImagePlacement, sampling: *const engine.Sampling) !usize {
+pub fn begin(self: *Engine, slot_idx: usize, tokens: []const u32, images: []const engine.ImagePlacement, sampling: *const engine.Sampling, max_new: usize, continuing: bool) !usize {
     if (!self.use_graph) return error.GenerationNeedsCudaGraph;
     try self.validatePrompt(tokens, images);
     if (tokens.len >= self.n_ctx) return error.ContextExceeded;
@@ -64,7 +64,7 @@ pub fn begin(self: *Engine, slot_idx: usize, tokens: []const u32, images: []cons
     try self.write(self.par.sampling.sliceOffset(slot_idx * @sizeOf(engine.Sampling)), std.mem.asBytes(sampling));
     try self.seedRing(self.par.rings.sliceOffset(slot_idx * engine.PEN_RING * F32), tokens, sampling);
     try self.parMask(slot_idx, null);
-    const reused = try self.preparePromptMm(tokens, images, false);
+    const reused = try self.preparePromptMm(tokens, images, .none, max_new, continuing);
     errdefer self.invalidateStream();
     try self.gpu.sync();
     self.par.seqs[slot_idx] = .{ .token = tokens[tokens.len - 1], .pos = tokens.len - 1 };
@@ -143,8 +143,7 @@ pub fn step(self: *Engine, active_slots: []const usize, out_tokens: []u32) !void
     errdefer {
         g.sync() catch {};
         for (active_slots) |slot_idx| {
-            self.streams[slot_idx].tokens.clearRetainingCapacity();
-            self.streams[slot_idx].snap_tokens.clearRetainingCapacity();
+            self.streams[slot_idx].invalidate();
             par.seqs[slot_idx] = null;
         }
     }
@@ -156,6 +155,7 @@ pub fn step(self: *Engine, active_slots: []const usize, out_tokens: []u32) !void
         if (id >= self.cfg.n_vocab_unpadded) return error.InvalidSampledToken;
         const seq = &par.seqs[slot_idx].?;
         self.streams[slot_idx].tokens.appendAssumeCapacity(seq.token);
+        self.touchStream(slot_idx);
         seq.* = .{ .token = id, .pos = seq.pos + 1 };
         token.* = id;
     }

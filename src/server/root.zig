@@ -264,6 +264,7 @@ const Run = struct {
     tools: std.ArrayList(protocol.ToolCall) = .empty,
     tool_count: usize = 0,
     usage: protocol.Usage = .{ .prompt_tokens = 0, .completion_tokens = 0 },
+    cache: ink.ram_cache.Telemetry = .{},
     sse: protocol.Sse,
     sampling: ink.Sampling,
     max_new: usize = 0,
@@ -483,6 +484,20 @@ const Run = struct {
         }
     }
 
+    fn recordCache(self: *Run, telemetry: ink.ram_cache.Telemetry, continuing: bool) void {
+        if (!continuing) {
+            self.usage.cached_tokens = telemetry.cached_tokens;
+            self.cache = telemetry;
+            return;
+        }
+        self.cache.restore_bytes += telemetry.restore_bytes;
+        self.cache.restore_ns += telemetry.restore_ns;
+        self.cache.save_bytes += telemetry.save_bytes;
+        self.cache.save_ns += telemetry.save_ns;
+        self.cache.evicted += telemetry.evicted;
+        self.cache.pool_bytes = telemetry.pool_bytes;
+    }
+
     fn report(self: *Run) !void {
         const state = self.worker.state;
         try self.emit(.{ .content = self.held.items });
@@ -500,10 +515,24 @@ const Run = struct {
             .completion => try protocol.writeTextCompletion(&out.writer, self.job.meta, self.content.items, finish, self.usage),
         }
         try self.job.send(state, .{ .final = try out.toOwnedSlice() });
-        if (!state.options.silent) std.log.info("request {d} {s}: {d} prompt ({d} cached), {d} output, {s} in {d:.2} s", .{
-            self.job.serial,                                                                                          @tagName(self.sse.endpoint), self.usage.prompt_tokens, self.usage.cached_tokens, self.usage.completion_tokens, @tagName(finish),
-            @as(f64, @floatFromInt(self.started.durationTo(.now(state.io, .awake)).nanoseconds)) / std.time.ns_per_s,
-        });
+        if (!state.options.silent) {
+            const cache = self.cache;
+            const pool_bytes = if (self.worker.engine.ram_cache) |*pool| pool.bytes else cache.pool_bytes;
+            var suffix: [256]u8 = undefined;
+            const details = if (pool_bytes != 0 or cache.save_bytes != 0 or cache.restore_bytes != 0)
+                std.fmt.bufPrint(&suffix, " | cache={s} anchor={s} restore_mib={d:.2} restore_ms={d:.2} save_mib={d:.2} save_ms={d:.2} pool_mib={d:.2} evicted={d}", .{
+                    @tagName(cache.source),                                   if (cache.anchor) |anchor| @tagName(anchor) else "none",
+                    @as(f64, @floatFromInt(cache.restore_bytes)) / (1 << 20), @as(f64, @floatFromInt(cache.restore_ns)) / std.time.ns_per_ms,
+                    @as(f64, @floatFromInt(cache.save_bytes)) / (1 << 20),    @as(f64, @floatFromInt(cache.save_ns)) / std.time.ns_per_ms,
+                    @as(f64, @floatFromInt(pool_bytes)) / (1 << 20),          cache.evicted,
+                }) catch unreachable
+            else
+                "";
+            std.log.info("request {d} {s}: {d} prompt ({d} cached), {d} output, {s} in {d:.2} s{s}", .{
+                self.job.serial,                                                                                          @tagName(self.sse.endpoint), self.usage.prompt_tokens, self.usage.cached_tokens, self.usage.completion_tokens, @tagName(finish),
+                @as(f64, @floatFromInt(self.started.durationTo(.now(state.io, .awake)).nanoseconds)) / std.time.ns_per_s, details,
+            });
+        }
     }
 };
 
@@ -572,13 +601,16 @@ const Worker = struct {
     }
 
     fn single(self: *const Worker, run: *Run) !void {
+        self.engine.setStreamScope(0, 0);
         while (!run.job.cancelled.load(.acquire)) {
-            const generated, const cached = try self.engine.generateMmSteered(run.prompt.items, run.images, &run.sampling, run.max_new - run.usage.completion_tokens, .{
+            const continuing = run.budget.forced_once;
+            const generated, _ = try self.engine.generateMmSteered(run.prompt.items, run.images, &run.sampling, run.max_new - run.usage.completion_tokens, .{
                 .ctx = run,
                 .mask = if (run.constraint != null) Run.mask else null,
                 .exact = if (run.budget.limit != null or run.constraint != null) Run.exact else null,
+                .continuing = continuing,
             }, run, Run.token);
-            if (!run.budget.forced_once) run.usage.cached_tokens = cached;
+            run.recordCache(self.engine.last_cache_telemetry, continuing);
             self.engine.gpu.allocator.free(generated);
             if (!try run.forceClose()) break;
         }
@@ -586,18 +618,18 @@ const Worker = struct {
 
     fn assign(self: *Worker, slots: []?Run, job: *Job) void {
         var run = self.prepare(job) orelse return;
-        var best: ?usize = null;
-        var score: usize = 0;
+        var idle: [ink.MAX_STREAMS]usize = undefined;
+        var count: usize = 0;
         for (slots, 0..) |slot, idx| {
             if (slot != null) continue;
-            const reuse = if (run.images.len == 0) self.engine.parReusable(idx, run.prompt.items) else self.engine.reusablePrompt(idx, run.prompt.items[0 .. run.prompt.items.len - 1], run.images);
-            if (best == null or reuse > score) {
-                best = idx;
-                score = reuse;
-            }
+            idle[count] = idx;
+            count += 1;
         }
-        const idx = best.?;
-        run.usage.cached_tokens = self.engine.parBegin(idx, run.prompt.items, run.images, &run.sampling) catch |err| return self.finish(&run, err);
+        const query: ink.ram_cache.Query = .{ .head = run.prompt.items[0 .. run.prompt.items.len - 1], .images = run.images, .draft = .none };
+        const idx = self.engine.planReuse(idle[0..count], query).slot;
+        self.engine.setStreamScope(idx, query.scope);
+        _ = self.engine.parBegin(idx, run.prompt.items, run.images, &run.sampling, run.max_new, false) catch |err| return self.finish(&run, err);
+        run.recordCache(self.engine.last_cache_telemetry, false);
         slots[idx] = run;
     }
 
@@ -605,7 +637,8 @@ const Worker = struct {
         if (try Run.token(run, id)) return true;
         if (run.job.cancelled.load(.acquire)) return false;
         if (!try run.forceClose()) return false;
-        _ = try self.engine.parBegin(idx, run.prompt.items, run.images, &run.sampling);
+        _ = try self.engine.parBegin(idx, run.prompt.items, run.images, &run.sampling, run.max_new - run.usage.completion_tokens, true);
+        run.recordCache(self.engine.last_cache_telemetry, true);
         return true;
     }
 

@@ -28,6 +28,7 @@ pub const vision = @import("vision.zig");
 pub const offload = @import("offload.zig");
 pub const cpu_moe = @import("cpu_moe.zig");
 pub const parallel = @import("parallel.zig");
+pub const ram_cache = @import("ram_cache.zig");
 
 pub const MAX_STREAMS = parallel.MAX_STREAMS;
 pub const LoadOptions = engine.LoadOptions;

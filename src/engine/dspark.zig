@@ -2,6 +2,7 @@ const std = @import("std");
 const core = @import("core");
 const cuda = @import("cuda");
 const engine = @import("engine.zig");
+const ram_cache = @import("ram_cache.zig");
 const prefill = @import("prefill.zig");
 const repack = @import("repack.zig");
 const DynamicKernel = @import("lora.zig").DynamicKernel;
@@ -343,6 +344,21 @@ pub const DSpark = struct {
         const live = self.frnn.ptr();
         const snap = self.frnn_snap.ptr();
         try self.bufs.gpu.copyD2D(if (save) snap else live, if (save) live else snap, self.frnn.bytes);
+    }
+
+    pub fn cacheLayer(self: *const DSpark, index: usize) ram_cache.DraftLayer {
+        const layer = self.layers[index];
+        return .{
+            .k = layer.kc.ptr(),
+            .v = layer.vc.ptr(),
+            .cap = layer.cap,
+            .window = if (layer.swa) self.n_swa - 1 else null,
+            .row_bytes = KV * @sizeOf(f16),
+        };
+    }
+
+    pub fn cacheRecurrent(self: *const DSpark, snapshot: bool) cuda.DevBuf {
+        return if (snapshot) self.frnn_snap else self.frnn;
     }
 
     pub fn dspSnapMargin(self: *const DSpark) usize {

@@ -1,6 +1,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const engine = @import("engine.zig");
+const ram_cache = @import("ram_cache.zig");
 const prefill = @import("prefill.zig");
 const profile = @import("profile.zig");
 const Q8M = @import("weights.zig").Q8M;
@@ -353,6 +354,11 @@ pub const Draft = struct {
 
     pub fn snapMargin(self: *const Draft, n_ctx: usize) usize {
         return if (self.cap >= n_ctx + BLOCK) std.math.maxInt(usize) else self.cap - WINDOW - BLOCK;
+    }
+
+    pub fn cacheLayer(self: *const Draft, index: usize) ram_cache.DraftLayer {
+        const layer = self.layers[index];
+        return .{ .k = layer.kc, .v = layer.vc, .cap = self.cap, .window = WINDOW, .row_bytes = KV * @sizeOf(f16) };
     }
 
     pub fn deinit(self: *Draft) void {
